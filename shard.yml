@@ -8,22 +8,31 @@ authors:
 
 dependencies:
   garnet-scene:
-    path: ../scene
+    github: garnet-engine/scene
+    branch: main
   glfw:
-    path: ../glfw.cr
+    github: garnet-engine/glfw.cr
+    branch: main
   gl:
-    path: ../gl.cr
+    github: garnet-engine/gl.cr
+    branch: main
   garnet-graphics:
-    path: ../graphics
+    github: garnet-engine/graphics
+    branch: main
   garnet-ecs:
-    path: ../ecs
+    github: garnet-engine/ecs
+    branch: main
   garnet-platform-glfw:
-    path: ../platform-glfw
+    github: garnet-engine/platform-glfw
+    branch: main
 
 development_dependencies:
   garnet-graphics-testing:
-    path: ../graphics-testing
+    github: garnet-engine/graphics-testing
+    branch: main
   egl:
-    path: ../egl.cr
+    github: garnet-engine/egl.cr
+    branch: main
   garnet-graphics-stb:
-    path: ../graphics-stb
+    github: garnet-engine/graphics-stb
+    branch: main

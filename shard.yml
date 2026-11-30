@@ -1,0 +1,29 @@
+name: garnet-renderer-gl
+description: Garnet engine OpenGL renderer
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+dependencies:
+  garnet-scene:
+    path: ../scene
+  glfw:
+    path: ../glfw.cr
+  gl:
+    path: ../gl.cr
+  garnet-graphics:
+    path: ../graphics
+  garnet-ecs:
+    path: ../ecs
+  garnet-platform-glfw:
+    path: ../platform-glfw
+
+development_dependencies:
+  garnet-graphics-testing:
+    path: ../graphics-testing
+  egl:
+    path: ../egl.cr
+  garnet-graphics-stb:
+    path: ../graphics-stb

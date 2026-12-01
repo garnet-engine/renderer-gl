@@ -11,24 +11,12 @@ module Garnet::OpenGL
     @ssao_program_3d : ::GL::Program?
     @ssao_blur_program_3d : ::GL::Program?
     @ssao_3d = {} of Tuple(Int32, Int32) => ::GL::Texture
-    @skin_buffer_3d : ::GL::Buffer?
-
-    # Screen-space outline shells (`Material3D#outline_pixels`). outline.x is
-    # the width in target pixels, outline.yz the size of one pixel in NDC and
-    # outline.w the view distance (clip w) beyond which the width thins.
-    # The offset follows the projected normal's direction in pixels: the
-    # derivative of the projected point along the normal, so it stays correct
-    # off-centre under perspective. Scaling by w undoes the perspective divide.
-    private OUTLINE_GLSL = <<-GLSL
-      if (outline.x > 0.0 && hasNormal && gl_Position.w > 0.0) {
-          vec4 along = viewProjection * vec4(worldNormal, 0.0);
-          vec2 screen = (along.xy * gl_Position.w - gl_Position.xy * along.w) / outline.yz;
-          float extent = length(screen);
-          if (extent > 1e-12)
-            gl_Position.xy += screen / extent * outline.x * length(normal) * outline.yz *
-              (outline.w > 0.0 ? min(gl_Position.w, outline.w) : gl_Position.w);
-        }
-      GLSL
+    @uniform_buffer_3d : ::GL::Buffer?
+    @uniforms_3d = Graphics::Mesh3DUniforms.new
+    @uniform_bytes_3d = IO::Memory.new
+    # Each batch's Draw3D block and parameter block offsets in `@uniform_buffer_3d`.
+    @uniform_offsets_3d = Hash(Graphics::DrawBatch3D, Tuple(Int32, Int32?)).new.compare_by_identity
+    @uniform_alignment_3d = 0
 
     # Edge lines (`Graphics::Edges3D`): a full-screen triangle that reads the
     # opaque draws' depth and blends ink over the color target.
@@ -164,261 +152,6 @@ module Garnet::OpenGL
       }
       GLSL
 
-    private VERTEX_3D = <<-GLSL
-      #version 330 core
-      layout(location=0) in vec3 position;
-      layout(location=1) in vec2 uv;
-      layout(location=2) in vec3 normal;
-      layout(location=3) in vec4 jointIndices;
-      layout(location=4) in vec4 jointWeights;
-      layout(location=5) in vec4 color;
-      layout(std140) uniform JointPalette { mat4 joints[128]; };
-      uniform mat4 models[32];
-      uniform mat4 viewProjection;
-      uniform bool hasUv;
-      uniform bool hasNormal;
-      uniform bool hasSkin;
-      uniform bool hasColor;
-      uniform vec4 outline;
-      out vec4 vertexColor;
-      out vec3 worldPosition;
-      out vec3 worldNormal;
-      out vec2 texcoord;
-      void main() {
-        mat4 model = models[gl_InstanceID];
-        if (hasSkin) {
-          ivec4 indices = ivec4(jointIndices);
-          model *= joints[indices.x] * jointWeights.x + joints[indices.y] * jointWeights.y +
-                   joints[indices.z] * jointWeights.z + joints[indices.w] * jointWeights.w;
-        }
-        vec4 p = vec4(position, 1.0);
-        worldPosition = (model * p).xyz;
-        mat3 basis = mat3(model);
-        mat3 cofactor = mat3(cross(basis[1], basis[2]), cross(basis[2], basis[0]), cross(basis[0], basis[1]));
-        worldNormal = hasNormal ? sign(dot(basis[0], cofactor[0])) * cofactor * normal : vec3(0.0);
-        texcoord = hasUv ? uv : vec2(0.0);
-        vertexColor = hasColor ? color : vec4(1.0);
-        gl_Position = viewProjection * vec4(worldPosition, 1.0);
-        #{OUTLINE_GLSL}
-        gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;
-      }
-      GLSL
-
-    private FRAGMENT_3D = <<-GLSL
-      #version 330 core
-      in vec3 worldPosition;
-      in vec3 worldNormal;
-      in vec2 texcoord;
-      in vec4 vertexColor;
-      uniform sampler2D base;
-      uniform vec4 tint;
-      uniform int alphaMode;
-      uniform float cutoff;
-      uniform bool premultiplied;
-      uniform bool unlit;
-      uniform bool bottomUp;
-      uniform vec4 uvU;
-      uniform vec4 uvV;
-      uniform vec4 environment[23];
-      uniform vec4 spotCones[8];
-      uniform vec4 diffuseProbe[6];
-      uniform vec4 physical;
-      uniform vec4 emission;
-      uniform vec4 mapFlags;
-      uniform sampler2D metallicRoughnessMap;
-      uniform sampler2D normalMap;
-      uniform sampler2D occlusionMap;
-      uniform sampler2D emissiveMap;
-      uniform sampler2D specularImage;
-      uniform vec4 boundShadow[48];
-      uniform vec4 cascadeShadow[15];
-      uniform float boundShadowFlip;
-      uniform sampler2D shadowImage;
-      uniform mat4 shadowView;
-      uniform vec4 shadow;
-      uniform vec4 clipPlane;
-      uniform highp sampler2D sceneDepthImage;
-      uniform mat4 inverseViewProjection;
-      uniform vec4 sceneDepthParams;
-      out vec4 pixel;
-      #{Graphics::PHYSICAL_LIGHT_SOURCE}
-      vec2 mapUv(vec2 coord, float flag) {
-        return flag < 0.0 ? vec2(coord.x, 1.0 - coord.y) : coord;
-      }
-      vec3 cubeShadowCoordinates(vec3 offset, mat4 viewInfo, vec2 extent) {
-          vec3 a = abs(offset);
-          vec3 face;
-          int slot;
-          if (a.x >= a.y && a.x >= a.z) {
-              bool positive = offset.x >= 0.0;
-              slot = positive ? 0 : 1;
-              face = vec3(positive ? offset.z : -offset.z, offset.y, a.x);
-          } else if (a.y >= a.z) {
-              bool positive = offset.y >= 0.0;
-              slot = positive ? 2 : 3;
-              face = vec3(-offset.x, positive ? -offset.z : offset.z, a.y);
-          } else {
-              bool positive = offset.z >= 0.0;
-              slot = positive ? 4 : 5;
-              face = vec3(positive ? -offset.x : offset.x, offset.y, a.z);
-          }
-          float near = viewInfo[0].w, range = viewInfo[1].w;
-          if (face.z < near || face.z > range) return vec3(0.0, 0.0, -1.0);
-          vec2 margin = vec2(1.5, 1.0) / extent;
-          vec2 uv = clamp(face.xy * vec2(0.5, -0.5) / face.z + 0.5, margin, 1.0 - margin);
-          uv = (uv + vec2(float(slot % 3), float(slot / 3))) / vec2(3.0, 2.0);
-          return vec3(uv, range / (range - near) * (1.0 - near / face.z));
-      }
-      void main() {
-        if (dot(clipPlane.xyz, worldPosition) + clipPlane.w < 0.0) discard;
-        vec3 point = vec3(texcoord, 1.0);
-        vec2 uv = vec2(dot(uvU.xyz, point), dot(uvV.xyz, point));
-        if (bottomUp) uv.y = 1.0 - uv.y;
-        vec4 texel = texture(base, uv);
-        float alpha = tint.a * texel.a * vertexColor.a;
-        if (alphaMode == 1 && alpha < cutoff) discard;
-        if (shadow.z == 2.0) {
-          pixel = vec4(tint.rgb, 1.0);
-          return;
-        }
-        if (shadow.z == 1.0) {
-          vec3 encoded = fract(clamp(gl_FragCoord.z, 0.0, 0.99999994) * vec3(1.0, 255.0, 65025.0));
-          encoded.xy -= encoded.yz / 255.0;
-          pixel = vec4(encoded, 1.0);
-          return;
-        }
-        if (alphaMode != 2) alpha = 1.0;
-        if (alphaMode == 2 && sceneDepthParams.z > 0.0) {
-          ivec2 dExtent = textureSize(sceneDepthImage, 0);
-          float sceneD = texelFetch(sceneDepthImage, clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), dExtent - 1), 0).r;
-          if (sceneD < 1.0) {
-            vec2 ndc = gl_FragCoord.xy * sceneDepthParams.xy * 2.0 - 1.0;
-            ndc.y *= sceneDepthParams.w;
-            vec4 sceneWorld = inverseViewProjection * vec4(ndc, sceneD, 1.0);
-            float delta = length(sceneWorld.xyz / sceneWorld.w - worldPosition);
-            alpha *= smoothstep(0.0, sceneDepthParams.z, delta);
-          }
-        }
-        if (premultiplied) texel.rgb = texel.a > 0.0 ? texel.rgb / texel.a : vec3(0.0);
-        vec3 normal = dot(worldNormal, worldNormal) > 0.0
-          ? (gl_FrontFacing ? 1.0 : -1.0) * normalize(worldNormal)
-          : normalize(cross(dFdx(worldPosition), dFdy(worldPosition)));
-        vec3 mappedEmission = emission.rgb;
-        float metallic = physical.y;
-        float roughness = physical.z;
-        float ambientOcclusion = 1.0;
-        if (mapFlags.x != 0.0) {
-            vec3 factors = texture(metallicRoughnessMap, mapUv(texcoord, mapFlags.x)).rgb;
-            roughness *= factors.g;
-            metallic *= factors.b;
-        }
-        if (mapFlags.y != 0.0) {
-            vec3 encoded = texture(normalMap, mapUv(texcoord, mapFlags.y)).rgb;
-            normal = garnetMappedNormal(normal, dFdx(worldPosition), dFdy(worldPosition),
-                                         dFdx(texcoord), dFdy(texcoord), encoded, physical.w);
-        }
-        if (mapFlags.z != 0.0)
-            ambientOcclusion = mix(1.0, texture(occlusionMap, mapUv(texcoord, mapFlags.z)).r, emission.w);
-        if (mapFlags.w != 0.0)
-            mappedEmission *= texture(emissiveMap, mapUv(texcoord, mapFlags.w)).rgb;
-        vec3 albedo = texel.rgb * tint.rgb * vertexColor.rgb;
-        vec3 toEye = environment[2].xyz - worldPosition;
-        vec3 eye = toEye * inversesqrt(max(dot(toEye, toEye), 0.000001));
-        vec3 light = environment[0].rgb;
-        vec3 probe = garnetDiffuseProbe(normal, diffuseProbe[0].rgb, diffuseProbe[1].rgb,
-            diffuseProbe[2].rgb, diffuseProbe[3].rgb, diffuseProbe[4].rgb, diffuseProbe[5].rgb);
-        vec3 reflected = (light + probe) * albedo * (1.0 - metallic) * ambientOcclusion;
-        if (physical.x > 0.0 && environment[21].z > 0.0)
-          reflected += ambientOcclusion * garnetSpecularEnvironment(specularImage, normal, eye, albedo,
-            metallic, roughness, environment[21].z, environment[21].w);
-        float visibility = 1.0;
-        bool directionalShadow = shadow.w == 1.0 || shadow.w == 3.0 || shadow.w == 4.0 || shadow.w == 5.0;
-        if (shadow.w == 2.0) {
-          vec3 q = cubeShadowCoordinates(worldPosition - shadowView[3].xyz, shadowView, vec2(textureSize(shadowImage, 0)));
-          float depth = dot(texture(shadowImage, vec2(q.x, 1.0 - q.y)).rgb, vec3(1.0, 1.0/255.0, 1.0/65025.0));
-          visibility = q.z - shadow.x > depth ? 1.0 - shadow.y : 1.0;
-        } else if (shadow.w == 4.0 || shadow.w == 5.0) {
-          mat4 cv0 = mat4(cascadeShadow[0], cascadeShadow[1], cascadeShadow[2], cascadeShadow[3]);
-          mat4 cv1 = mat4(cascadeShadow[4], cascadeShadow[5], cascadeShadow[6], cascadeShadow[7]);
-          mat4 cv2 = mat4(cascadeShadow[8], cascadeShadow[9], cascadeShadow[10], cascadeShadow[11]);
-          visibility = garnetCascadeVisibility(shadowImage, worldPosition,
-              cv0, cv1, cv2, cascadeShadow[12], cascadeShadow[13], cascadeShadow[14],
-              vec2(textureSize(shadowImage, 0)), boundShadowFlip);
-        } else if (directionalShadow) {
-          vec4 projected = shadowView * vec4(worldPosition, 1.0);
-          vec3 q = projected.xyz / projected.w;
-          if (projected.w > 0.0 && all(lessThanEqual(abs(q.xy), vec2(1.0))) && q.z >= 0.0 && q.z <= 1.0) {
-            vec2 uv = q.xy * 0.5 + 0.5;
-            vec2 texelSize = 1.0 / vec2(textureSize(shadowImage, 0));
-            int radius = shadow.w == 3.0 ? 1 : 0;
-            float blocked = 0.0;
-            for (int y = -radius; y <= radius; y++) {
-              for (int x = -radius; x <= radius; x++) {
-                float depth = dot(texture(shadowImage, uv + vec2(x, y) * texelSize).rgb, vec3(1.0, 1.0/255.0, 1.0/65025.0));
-                blocked += q.z - shadow.x > depth ? 1.0 : 0.0;
-              }
-            }
-            visibility = 1.0 - shadow.y * blocked / (radius == 1 ? 9.0 : 1.0);
-          }
-        }
-        for (int i = 0; i < int(environment[0].w); i++) {
-          vec4 source = environment[4 + 2*i];
-          vec3 toLight = source.w > 0.0 ? source.xyz - worldPosition : source.xyz;
-          float distance = max(length(toLight), 1e-6);
-          float gain = source.w > 0.0 ? max(1.0 - distance / source.w, 0.0) : 1.0;
-          vec4 beam = spotCones[i];
-          gain *= garnetSpotGain(beam.xyz, environment[5 + 2*i].w, beam.w, toLight / distance);
-          bool caster = (directionalShadow && source.w == 0.0) ||
-              (shadow.w == 2.0 && source.w > 0.0 && length(source.xyz - shadowView[3].xyz) < 1e-4);
-          float occlusion = caster ? visibility : 1.0;
-          if (caster) visibility = 1.0;
-          int slot = i * 6;
-          vec4 settings = boundShadow[slot + 5];
-          if (settings.z == 4.0 || settings.z == 5.0) {
-            mat4 cv0 = mat4(cascadeShadow[0], cascadeShadow[1], cascadeShadow[2], cascadeShadow[3]);
-            mat4 cv1 = mat4(cascadeShadow[4], cascadeShadow[5], cascadeShadow[6], cascadeShadow[7]);
-            mat4 cv2 = mat4(cascadeShadow[8], cascadeShadow[9], cascadeShadow[10], cascadeShadow[11]);
-            occlusion *= garnetCascadeVisibility(shadowImage, worldPosition,
-                cv0, cv1, cv2, cascadeShadow[12], cascadeShadow[13], cascadeShadow[14],
-                vec2(textureSize(shadowImage, 0)), boundShadowFlip);
-          } else if (settings.z > 0.0) {
-            mat4 view = mat4(boundShadow[slot], boundShadow[slot+1], boundShadow[slot+2], boundShadow[slot+3]);
-            occlusion *= garnetBoundVisibility(shadowImage, worldPosition, view, boundShadow[slot+4], settings,
-                vec2(textureSize(shadowImage, 0)), boundShadowFlip);
-          }
-          vec3 radiance = environment[5 + 2*i].rgb * gain * gain * occlusion;
-          vec3 direction = toLight / distance;
-          if (physical.x > 0.0)
-              reflected += radiance * garnetPhysicalLight(albedo, normal, eye, direction, metallic, roughness);
-          else
-              light += radiance * max(dot(normal, direction), 0.0);
-        }
-        vec3 rgb = unlit ? albedo : (physical.x > 0.0 ? reflected + mappedEmission : albedo * light);
-        float height = worldPosition.y - environment[3].x;
-        float fog = environment[1].w * length(worldPosition - environment[2].xyz) *
-            exp(clamp(-height * environment[2].w, -20.0, 20.0));
-        // The fog lit by the first directional light, scattered toward the eye
-        // (Henyey-Greenstein phase, scaled so even scattering is 1).
-        vec3 fogOffset = worldPosition - environment[2].xyz;
-        vec3 fogView = fogOffset / max(length(fogOffset), 1e-6);
-        vec3 fogColor = environment[1].rgb;
-        if (environment[3].y > 0.0) {
-            for (int i = 0; i < int(environment[0].w); i++) {
-                if (environment[4 + 2*i].w != 0.0) continue;
-                float g = environment[3].z;
-                float c = dot(fogView, normalize(length(environment[22].xyz) > 0.0 ? environment[22].xyz : environment[4 + 2*i].xyz));
-                fogColor += environment[5 + 2*i].rgb * environment[3].y * (1.0 - g*g) / pow(max(1.0 + g*g - 2.0*g*c, 1e-4), 1.5);
-                break;
-            }
-        }
-        rgb = mix(rgb, fogColor, 1.0 - exp(-fog * fog));
-        float localFog = environment[20].w * length(worldPosition - environment[2].xyz) *
-            exp(clamp(-(worldPosition.y - environment[21].x) * environment[21].y, -20.0, 20.0));
-        rgb = mix(rgb, environment[20].rgb, 1.0 - exp(-localFog * localFog));
-        pixel = vec4(rgb * alpha, alpha);
-      }
-      GLSL
-
     @batch_pool = Graphics::DrawBatch3D::Pool.new
 
     private def supports_transient_3d? : Bool
@@ -516,78 +249,54 @@ module Garnet::OpenGL
       @context.clear(LibGL::COLOR_BUFFER_BIT | LibGL::DEPTH_BUFFER_BIT)
       @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
       vao.bind
-      @context.active_texture(LibGL::TEXTURE1)
-      shadow_texture.handle.bind(::GL::Texture::Target::Texture2D)
-      shadow_texture.handle.parameter(LibGL::TEXTURE_MIN_FILTER, LibGL::NEAREST.to_i32)
-      shadow_texture.handle.parameter(LibGL::TEXTURE_MAG_FILTER, LibGL::NEAREST.to_i32)
-      @context.active_texture(LibGL::TEXTURE6)
-      specular.handle.bind(::GL::Texture::Target::Texture2D)
-      @context.bind_sampler(6_u32, map_sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)))
-      @context.active_texture(LibGL::TEXTURE0)
-      ::GL::Buffer::Target::Uniform.bind_buffer_base(0_u32, skin_buffer_3d)
+      bind_frame_textures_3d(shadow_texture, specular)
       environment = frame.environment.uniforms(frame.eye)
       environment[87] = 1_f32 if specular.bottom_up?
-      spots = frame.environment.spot_uniforms
-      probe = frame.environment.diffuse_probe_uniforms
-      scene_env = frame.environment.scene_uniforms
-      current = nil
-      reset_draw_state_3d
-      stage_skin_palettes_3d(draws)
       edges = frame.edges if frame.output.color?
       ssao = frame.ssao if frame.output.color?
-      needs_scene_depth = frame.output.color? && draws.any? { |b| b.draw.material.reads_scene_depth? }
+      needs_scene_depth = frame.output.color? && draws.any?(&.draw.material.reads_scene_depth?)
       inv_vp = needs_scene_depth ? frame.inverse_view_projection : (frame.view_projection.inverse? || Garnet::Math::Mat4.identity)
+      shadow = frame.shadow
+      @uniforms_3d.frame(view_projection: frame.view_projection, environment: environment,
+        probe: frame.environment.diffuse_probe_uniforms, spots: frame.environment.spot_uniforms, bound_shadows: bound,
+        cascade_shadows: cascades, scene_env: frame.environment.scene_uniforms,
+        shadow_view: shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity,
+        shadow: StaticArray[shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32, frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32],
+        clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: shadow_texture.bottom_up?)
+      stage_uniforms_3d(frame, draws)
+      current = nil
+      reset_draw_state_3d
       first, last = (edges || ssao || needs_scene_depth) ? Graphics::DrawBatch3D.edge_phases(draws) : {draws, [] of Graphics::DrawBatch3D}
       {first, last}.each_with_index do |phase, index|
-      if index == 1
-        next unless edges || ssao || needs_scene_depth
-        paint_ssao_3d(frame, ssao, depth, scene_fbo, specular) if ssao
-        paint_edges_3d(frame, edges, depth) if edges
-        if needs_scene_depth
-          sd_tex = snapshot_scene_depth_3d(frame.target, depth, scene_fbo)
-          @context.active_texture(LibGL::TEXTURE7)
-          sd_tex.bind(::GL::Texture::Target::Texture2D)
-          @context.bind_sampler(7_u32, ::GL::Sampler.new(0_u32))
-          @context.active_texture(LibGL::TEXTURE0)
+        if index == 1
+          next unless edges || ssao || needs_scene_depth
+          paint_ssao_3d(frame, ssao, depth, scene_fbo) if ssao
+          paint_edges_3d(frame, edges, depth) if edges
+          if needs_scene_depth
+            sd_tex = snapshot_scene_depth_3d(frame.target, depth, scene_fbo)
+            unit = Graphics::Shaders::Mesh3D::BINDINGS["sceneDepthImage"].to_u32
+            @context.active_texture(LibGL::TEXTURE0 + unit)
+            sd_tex.bind(::GL::Texture::Target::Texture2D)
+            @context.bind_sampler(unit, ::GL::Sampler.new(0_u32))
+            @context.active_texture(LibGL::TEXTURE0)
+          end
+          # The passes above reuse texture units the mesh programs read.
+          bind_frame_textures_3d(shadow_texture, specular)
+          vao.bind
+          current = nil
         end
-        vao.bind
-        current = nil
-      end
-      phase.each do |batch|
-        program = program_3d(frame.output.color? ? batch.draw.material.program : nil)
-        unless program.same?(current)
-          program.use
-          skin_block = program.get_uniform_block_index("JointPalette".to_unsafe)
-          program.uniform_block_binding(skin_block, 0_u32) unless skin_block == UInt32::MAX
-          @context.uniform1i(program.uniform_location("base"), 0)
-          @context.uniform1i(program.uniform_location("shadowImage"), 1)
-          @context.uniform1i(program.uniform_location("specularImage"), 6)
-          @context.uniform1i(program.uniform_location("sceneDepthImage"), 7)
-          @context.uniform_matrix4fv(program.uniform_location("inverseViewProjection"), 1, 0_u8, inv_vp.to_unsafe)
-          @context.uniform4fv(program.uniform_location("boundShadow[0]"), bound.size // 4, bound.to_unsafe)
-          @context.uniform4fv(program.uniform_location("cascadeShadow[0]"), cascades.size // 4, cascades.to_unsafe)
-          @context.uniform4fv(program.uniform_location("sceneEnv[0]"), 2, scene_env.to_unsafe)
-          @context.uniform1f(program.uniform_location("boundShadowFlip"), shadow_texture.bottom_up? ? 1_f32 : 0_f32)
-          shadow = frame.shadow
-          shadow_mat = shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity
-          @context.uniform_matrix4fv(program.uniform_location("shadowView"), 1, 0_u8, shadow_mat.to_unsafe)
-          @context.uniform4f(program.uniform_location("shadow"), shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32,
-            frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32)
-          cp = frame.clip_plane_uniform
-          @context.uniform4f(program.uniform_location("clipPlane"), cp[0], cp[1], cp[2], cp[3])
-          vp = frame.view_projection
-          @context.uniform_matrix4fv(program.uniform_location("viewProjection"), 1, 0_u8, vp.to_unsafe)
-          @context.uniform4fv(program.uniform_location("environment[0]"), environment.size // 4, environment.to_unsafe)
-          @context.uniform4fv(program.uniform_location("diffuseProbe[0]"), probe.size // 4, probe.to_unsafe)
-          @context.uniform4fv(program.uniform_location("spotCones[0]"), spots.size // 4, spots.to_unsafe)
-          current = program
-          reset_draw_state_3d
+        phase.each do |batch|
+          program = program_3d(frame.output.color? ? batch.draw.material.program : nil)
+          unless program.same?(current)
+            program.use
+            current = program
+            reset_draw_state_3d
+          end
+          draw_3d(program, vao, batch)
         end
-        draw_3d(frame, program, vao, batch)
-      end
       end
     ensure
-      @context.active_texture(LibGL::TEXTURE7)
+      @context.active_texture(LibGL::TEXTURE0 + Graphics::Shaders::Mesh3D::BINDINGS["sceneDepthImage"].to_u32)
       LibGL.bind_texture(LibGL::TEXTURE_2D, 0_u32)
       @context.active_texture(LibGL::TEXTURE0)
       @context.front_face(LibGL::CCW)
@@ -595,18 +304,78 @@ module Garnet::OpenGL
       @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
       unless @map_samplers_3d.empty?
         empty = ::GL::Sampler.new(0_u32)
-        {0_u32, 2_u32, 3_u32, 4_u32, 5_u32, 6_u32}.each { |unit| @context.bind_sampler(unit, empty) }
+        Graphics::Shaders::Mesh3D::BINDINGS.each_value { |unit| @context.bind_sampler(unit.to_u32, empty) }
       end
       vao.try &.unbind
       ::GL::Program.unuse
     end
 
+    # Binds the shadow atlas and specular environment every mesh program reads.
+    private def bind_frame_textures_3d(shadow_texture, specular) : Nil
+      bindings = Graphics::Shaders::Mesh3D::BINDINGS
+      shadow_unit = bindings["shadowImage"].to_u32
+      @context.active_texture(LibGL::TEXTURE0 + shadow_unit)
+      shadow_texture.handle.bind(::GL::Texture::Target::Texture2D)
+      @context.bind_sampler(shadow_unit, map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest)))
+      specular_unit = bindings["specularImage"].to_u32
+      @context.active_texture(LibGL::TEXTURE0 + specular_unit)
+      specular.handle.bind(::GL::Texture::Target::Texture2D)
+      @context.bind_sampler(specular_unit, map_sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)))
+      @context.active_texture(LibGL::TEXTURE0)
+    end
+
+    # Packs every batch's Draw3D block (and material parameters) into one
+    # uniform buffer with a single upload, recording each batch's offsets.
+    # Rewriting one block between draws would stall the driver on every draw.
+    private def stage_uniforms_3d(frame, draws) : Nil
+      @uniform_offsets_3d.clear
+      staged = @uniform_bytes_3d
+      staged.clear
+      target = frame.target
+      draws.each do |batch|
+        draw = batch.draw
+        material = draw.material
+        mesh = draw.mesh
+        resolved = prepare(material.texture || Graphics::Drawing.white)
+        flags = StaticArray(Float32, 4).new do |index|
+          material.physical_maps[index].try { |map| prepare(map.texture).bottom_up? ? -1_f32 : 1_f32 } || 0_f32
+        end
+        bytes = @uniforms_3d.draw(batch, uvs: !mesh.uvs.nil?, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
+          premultiplied: resolved.info.alpha_mode.premultiplied?, base_bottom_up: resolved.bottom_up?, map_flags: flags,
+          outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
+          scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, 1_f32])
+        offset = align_uniforms_3d(staged)
+        staged.write(bytes)
+        parameter_offset = if frame.output.color? && material.program && (values = material.parameters)
+                             at = align_uniforms_3d(staged)
+                             values.with_bytes { |parameters| staged.write(parameters) }
+                             at
+                           end
+        @uniform_offsets_3d[batch] = {offset, parameter_offset}
+      end
+      return if staged.pos == 0
+      buffer = @uniform_buffer_3d ||= ::GL::Buffer.new
+      uniform = ::GL::Buffer::Target::Uniform
+      uniform.bind_buffer(buffer)
+      bytes = staged.to_slice
+      # Orphan the previous storage so the upload never waits on the GPU.
+      uniform.buffer_data(LibC::SSizeT.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
+    end
+
+    private def align_uniforms_3d(io : IO::Memory) : Int32
+      alignment = @uniform_alignment_3d
+      if alignment == 0
+        alignment = @uniform_alignment_3d = {@context.integer(LibGL::UNIFORM_BUFFER_OFFSET_ALIGNMENT), 16}.max
+      end
+      ((alignment - io.pos % alignment) % alignment).times { io.write_byte(0_u8) }
+      io.pos.to_i32
+    end
+
     # State last sent while painting one frame. Draw calls only resend what
-    # changed: geometry bindings, material uniforms, blend and cull state.
+    # changed: geometry bindings, material textures, blend and cull state.
     @state_mesh : Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)? = nil
     @state_index_offset = 0
     @state_material : Graphics::Material3D? = nil
-    @state_texture : UInt64? = nil
     @state_blend : Tuple(Graphics::Alpha3D, Bool)? = nil
     @state_cull : Bool? = nil
 
@@ -614,12 +383,11 @@ module Garnet::OpenGL
       @state_mesh = nil
       @state_index_offset = 0
       @state_material = nil
-      @state_texture = nil
       @state_blend = nil
       @state_cull = nil
     end
 
-    private def draw_3d(frame, program, vao, batch) : Nil
+    private def draw_3d(program, vao, batch) : Nil
       draw = batch.draw
       mesh, material = draw.mesh, draw.material
       blend_state = {material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque, material.depth_write?}
@@ -651,82 +419,47 @@ module Garnet::OpenGL
         vao.attribute_buffer(0_u32, pos_slice.buffer, 3, LibGL::FLOAT, offset: pos_slice.offset)
         bind_attribute_3d(vao, 1_u32, mesh.uvs, 2)
         bind_attribute_3d(vao, 2_u32, mesh.normals, 3)
-        bind_attribute_3d(vao, 5_u32, mesh.colors, 4)
         bind_attribute_3d(vao, 3_u32, skin.try(&.binding.joints), 4)
         bind_attribute_3d(vao, 4_u32, skin.try(&.binding.weights), 4)
+        bind_attribute_3d(vao, 5_u32, mesh.colors, 4)
         idx_slice = upload(mesh.indices, @indices)
         vao.index_buffer = idx_slice.buffer
         @state_index_offset = idx_slice.offset
-        @context.uniform1i(program.uniform_location("hasUv"), mesh.uvs ? 1 : 0)
-        @context.uniform1i(program.uniform_location("hasNormal"), mesh.normals ? 1 : 0)
-        @context.uniform1i(program.uniform_location("hasColor"), mesh.colors ? 1 : 0)
-        @context.uniform1i(program.uniform_location("hasSkin"), skin ? 1 : 0)
         @state_mesh = key
       end
-      if skin && (offset = @skin_offsets[batch]?)
-        ::GL::Buffer::Target::Uniform.bind_buffer_range(0_u32, skin_buffer_3d, LibC::SSizeT.new(offset), LibC::SSizeT.new(SKIN_BLOCK_BYTES))
+      offset, parameter_offset = @uniform_offsets_3d[batch]
+      uniform = ::GL::Buffer::Target::Uniform
+      buffer = @uniform_buffer_3d || raise Graphics::BackendError.new("3D uniforms were not staged")
+      uniform.bind_buffer_range(DRAW_BINDING_3D, buffer, LibC::SSizeT.new(offset), LibC::SSizeT.new(Graphics::Shaders::Mesh3D::Draw3D::SIZE))
+      if (start = parameter_offset) && (fragment = material.program)
+        uniform.bind_buffer_range(PARAMETER_BINDING_3D, buffer, LibC::SSizeT.new(start), LibC::SSizeT.new(fragment.parameter_size))
       end
       unless @state_material == material
         resolved = prepare(material.texture || Graphics::Drawing.white)
-        texture = resolved.handle
-        unless @state_texture == Graphics.cache_key(texture)
-          texture.bind(::GL::Texture::Target::Texture2D)
-          @state_texture = Graphics.cache_key(texture)
-        end
+        @context.active_texture(LibGL::TEXTURE0)
+        resolved.handle.bind(::GL::Texture::Target::Texture2D)
         # A sampler object avoids rewriting texture parameters, which forces
         # drivers to revalidate the texture on every draw.
         @context.bind_sampler(0_u32, map_sampler_3d(material.sampler.for_levels(resolved.levels)))
-        physical = material.physical_uniforms
-        @context.uniform4f(program.uniform_location("physical"), physical[0], physical[1], physical[2], physical[3])
-        @context.uniform4f(program.uniform_location("emission"), physical[4], physical[5], physical[6], physical[7])
-        flags = bind_physical_maps(program, material)
-        @context.uniform4f(program.uniform_location("mapFlags"), flags[0], flags[1], flags[2], flags[3])
-        tint = material.tint
-        @context.uniform4f(program.uniform_location("tint"), tint.red, tint.green, tint.blue, tint.alpha)
-        @context.uniform1i(program.uniform_location("alphaMode"), material.alpha.value)
-        @context.uniform1f(program.uniform_location("cutoff"), material.cutoff)
-        @context.uniform4f(program.uniform_location("sceneDepthParams"),
-          1_f32 / frame.target.width, 1_f32 / frame.target.height, material.soft_depth, 1_f32)
-        @context.uniform1i(program.uniform_location("unlit"), material.unlit? ? 1 : 0)
-        @context.uniform1i(program.uniform_location("bottomUp"), resolved.bottom_up? ? 1 : 0)
-        @context.uniform1i(program.uniform_location("premultiplied"), resolved.info.alpha_mode.premultiplied? ? 1 : 0)
-        uv = material.uv_transform
-        @context.uniform4f(program.uniform_location("uvU"), uv[0], uv[1], uv[2], uv[3])
-        @context.uniform4f(program.uniform_location("uvV"), uv[4], uv[5], uv[6], uv[7])
-        params = material.parameters
-        @context.uniform4f(program.uniform_location("userParameters"), params[0], params[1], params[2], params[3])
-        target = frame.target
-        @context.uniform4f(program.uniform_location("outline"), frame.outline_pixels(material),
-          2_f32 / target.width, 2_f32 / target.height, material.outline_distance)
+        bind_physical_maps(material)
         @state_material = material
       end
-      floats = @model_floats
-      batch.each_transform do |matrix, i|
-        16.times { |k| floats[i * 16 + k] = matrix.unsafe_fetch(k) }
-      end
-      @context.uniform_matrix4fv(program.uniform_location("models[0]"), batch.size, 0_u8, floats.to_unsafe)
       @context.draw_elements_instanced(LibGL::TRIANGLES, mesh.indices.size, LibGL::UNSIGNED_INT, Pointer(Void).new(@state_index_offset.to_u64), batch.size)
     end
 
-    private def bind_physical_maps(program, material) : StaticArray(Float32, 4)
-      flags = StaticArray(Float32, 4).new(0_f32)
+    DRAW_BINDING_3D      = Graphics::Shaders::Mesh3D::BINDINGS["draw"].to_u32
+    PARAMETER_BINDING_3D = 9_u32
+    PHYSICAL_MAPS_3D     = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
+
+    private def bind_physical_maps(material) : Nil
       material.physical_maps.each_with_index do |map, index|
-        name = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}[index]
-        location = program.uniform_location(name)
-        next if location < 0
-        unless map
-          @context.uniform1i(location, 0)
-          next
-        end
-        unit = (2 + index).to_u32
+        next unless map
+        unit = Graphics::Shaders::Mesh3D::BINDINGS[PHYSICAL_MAPS_3D[index]].to_u32
         @context.active_texture(LibGL::TEXTURE0 + unit)
         native = prepare(map.texture)
         native.handle.bind(::GL::Texture::Target::Texture2D)
-        flags[index] = native.bottom_up? ? -1_f32 : 1_f32
         @context.bind_sampler(unit, map_sampler_3d(map.sampler.for_levels(native.levels)))
-        @context.uniform1i(location, unit.to_i32)
       end
-      flags
     ensure
       @context.active_texture(LibGL::TEXTURE0)
     end
@@ -758,52 +491,6 @@ module Garnet::OpenGL
       end
     end
 
-    # Bytes of the JointPalette uniform block; every bound range must cover it.
-    SKIN_BLOCK_BYTES = Graphics::SkinPose3D::MAX_JOINTS * 64
-    @skin_offsets = Hash(Graphics::DrawBatch3D, Int32).new.compare_by_identity
-    @skin_floats = [] of Float32
-    # Reused instance-transform staging for one batch (up to MAX_INSTANCES).
-    @model_floats = Array(Float32).new(Graphics::DrawBatch3D::MAX_INSTANCES * 16, 0_f32)
-    @skin_capacity = 0
-
-    # Writes every skinned draw's joint palette for this pass into one buffer
-    # with a single upload, and records each draw's range. Rewriting a shared
-    # palette between draws would stall the driver on every skinned draw.
-    private def stage_skin_palettes_3d(draws) : Nil
-      @skin_offsets.clear
-      stride = SKIN_BLOCK_BYTES
-      count = draws.count(&.draw.skin)
-      return if count == 0
-      needed = count * stride // 4
-      # Grow-only staging reused across frames to avoid per-frame large allocations.
-      @skin_floats.concat(Array(Float32).new(needed - @skin_floats.size, 0_f32)) if @skin_floats.size < needed
-      floats = @skin_floats
-      slot = 0
-      draws.each do |batch|
-        next unless skin = batch.draw.skin
-        base = slot * stride // 4
-        skin.each_matrix_value { |i, value| floats[base + i] = value }
-        @skin_offsets[batch] = slot * stride
-        slot += 1
-      end
-      target = ::GL::Buffer::Target::Uniform
-      target.bind_buffer(skin_buffer_3d)
-      bytes = LibC::SSizeT.new(needed * sizeof(Float32))
-      # Orphan the previous storage so the upload never waits on the GPU.
-      target.buffer_data(bytes, floats.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
-      ::GL.keep_alive(floats)
-    end
-
-    private def skin_buffer_3d : ::GL::Buffer
-      @skin_buffer_3d ||= begin
-        buffer = ::GL::Buffer.new
-        target = ::GL::Buffer::Target::Uniform
-        target.bind_buffer(buffer)
-        target.buffer_data(LibC::SSizeT.new(Graphics::SkinPose3D::MAX_JOINTS * 64), Pointer(Void).null, LibGL::STREAM_DRAW)
-        buffer
-      end
-    end
-
     private def wrap_3d(wrap : Graphics::Wrap3D) : Int32
       case wrap
       in .clamp?  then LibGL::CLAMP_TO_EDGE.to_i32
@@ -814,18 +501,34 @@ module Garnet::OpenGL
 
     private def program_3d(custom : Graphics::Fragment3D?) : ::GL::Program
       if custom
-        @material_programs_3d[custom] ||= make_program_3d(custom.glsl || raise ArgumentError.new("Material requires a GLSL shader artifact"))
+        @material_programs_3d[custom] ||= make_program_3d(profile.gles? ? custom.essl : custom.glsl)
       else
-        @program_3d ||= make_program_3d(FRAGMENT_3D)
+        entry = Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT
+        @program_3d ||= make_program_3d(profile.gles? ? entry.essl : entry.glsl)
       end
     end
 
-    private def make_program_3d(source : String) : ::GL::Program
-      vertex = ::GL::VertexShader.new(shader_source(VERTEX_3D))
-      fragment = ::GL::FragmentShader.new(shader_source(source))
+    # Links the shared vertex stage with *fragment* and binds the names
+    # `garnet shaders build` gives GLSL bindings to the same-numbered uniform
+    # block bindings and texture units.
+    private def make_program_3d(fragment_source : String) : ::GL::Program
+      entry = Graphics::Shaders::Mesh3D::MESH3D_VERTEX
+      vertex = ::GL::VertexShader.new(profile.gles? ? entry.essl : entry.glsl)
+      fragment = ::GL::FragmentShader.new(fragment_source)
       vertex.compile
       fragment.compile
-      ::GL::Program.create([vertex.as(::GL::Shader), fragment.as(::GL::Shader)])
+      program = ::GL::Program.create([vertex.as(::GL::Shader), fragment.as(::GL::Shader)])
+      {DRAW_BINDING_3D, PARAMETER_BINDING_3D}.each do |binding|
+        index = program.get_uniform_block_index("garnet_block#{binding}".to_unsafe)
+        program.uniform_block_binding(index, binding) unless index == UInt32::MAX
+      end
+      program.use
+      Graphics::Shaders::Mesh3D::BINDINGS.each_value do |binding|
+        location = program.uniform_location("garnet_sampler#{binding}")
+        @context.uniform1i(location, binding) if location >= 0
+      end
+      ::GL::Program.unuse
+      program
     ensure
       vertex.try &.delete
       fragment.try &.delete
@@ -902,7 +605,8 @@ module Garnet::OpenGL
 
     # Computes raw horizon ambient occlusion into a scratch target, then
     # applies an edge-preserving bilateral blur blended onto the color buffer.
-    private def paint_ssao_3d(frame, ssao : Graphics::SSAO3D, depth : ::GL::Texture, scene_fbo : ::GL::Framebuffer, specular : NativeTexture) : Nil
+    # Leaves texture units 6 and 7 unbound; `#paint_3d` rebinds the mesh textures afterwards.
+    private def paint_ssao_3d(frame, ssao : Graphics::SSAO3D, depth : ::GL::Texture, scene_fbo : ::GL::Framebuffer) : Nil
       framebuffer = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
       LibGL.framebuffer_texture_2d(LibGL::FRAMEBUFFER, LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, 0_u32, 0)
       raw_program = @ssao_program_3d ||= begin
@@ -977,8 +681,7 @@ module Garnet::OpenGL
         @context.active_texture(LibGL::TEXTURE7)
         LibGL.bind_texture(LibGL::TEXTURE_2D, 0_u32)
         @context.active_texture(LibGL::TEXTURE6)
-        specular.handle.bind(::GL::Texture::Target::Texture2D)
-        @context.bind_sampler(6_u32, map_sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)))
+        LibGL.bind_texture(LibGL::TEXTURE_2D, 0_u32)
         @context.active_texture(LibGL::TEXTURE0)
         framebuffer.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0)
         @context.enable(LibGL::DEPTH_TEST)
@@ -1046,7 +749,7 @@ module Garnet::OpenGL
         vao.delete
       end
       @program_3d.try &.delete
-      @skin_buffer_3d.try &.delete
+      @uniform_buffer_3d.try &.delete
       @material_programs_3d.each_value(&.delete)
       @material_programs_3d.clear
       @map_samplers_3d.each_value(&.delete)

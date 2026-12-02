@@ -12,145 +12,12 @@ module Garnet::OpenGL
     @ssao_blur_program_3d : ::GL::Program?
     @ssao_3d = {} of Tuple(Int32, Int32) => ::GL::Texture
     @uniform_buffer_3d : ::GL::Buffer?
+    @screen_uniforms_3d : ::GL::Buffer?
     @uniforms_3d = Graphics::Mesh3DUniforms.new
     @uniform_bytes_3d = IO::Memory.new
     # Each batch's Draw3D block and parameter block offsets in `@uniform_buffer_3d`.
     @uniform_offsets_3d = Hash(Graphics::DrawBatch3D, Tuple(Int32, Int32?)).new.compare_by_identity
     @uniform_alignment_3d = 0
-
-    # Edge lines (`Graphics::Edges3D`): a full-screen triangle that reads the
-    # opaque draws' depth and blends ink over the color target.
-    private EDGE_VERTEX_3D = <<-GLSL
-      #version 330 core
-      void main() {
-        vec2 corner = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-        gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
-      }
-      GLSL
-
-    private EDGE_FRAGMENT_3D = <<-GLSL
-      #version 330 core
-      uniform highp sampler2D depthImage;
-      uniform mat4 inverseViewProjection;
-      uniform vec4 edgeEye;
-      uniform vec4 edgeSettings;
-      uniform vec4 edgeColor;
-      uniform vec2 pixelSize;
-      out vec4 pixel;
-      #{Graphics::EDGES_GLSL}
-      float depthAt(vec2 q) {
-        ivec2 extent = textureSize(depthImage, 0);
-        return texelFetch(depthImage, clamp(ivec2(q), ivec2(0), extent - 1), 0).r;
-      }
-      void main() {
-        vec2 q = floor(gl_FragCoord.xy);
-        vec2 x = vec2(1.0, 0.0);
-        vec2 y = vec2(0.0, 1.0);
-        float c = edgeSettings.x;
-        float d = edgeSettings.y;
-        vec4 crease = vec4(depthAt(q - x * c), depthAt(q + x * c), depthAt(q - y * c), depthAt(q + y * c));
-        vec4 contour = vec4(depthAt(q - x * d), depthAt(q + x * d), depthAt(q - y * d), depthAt(q + y * d));
-        float line = garnetEdgeLine(q, depthAt(q), crease, contour, inverseViewProjection, edgeEye, pixelSize, 1.0, edgeSettings);
-        if (line <= 0.0) discard;
-        pixel = edgeColor * line;
-      }
-      GLSL
-
-    private SSAO_FRAGMENT_3D = <<-GLSL
-      #version 330 core
-      uniform highp sampler2D depthImage;
-      uniform mat4 inverseViewProjection;
-      uniform vec4 ssaoEye;
-      uniform vec4 ssaoSettings;
-      uniform vec2 pixelSize;
-      out vec4 pixel;
-      #{Graphics::SSAO_GLSL}
-      float depthAt(vec2 q) {
-        ivec2 extent = textureSize(depthImage, 0);
-        return texelFetch(depthImage, clamp(ivec2(q), ivec2(0), extent - 1), 0).r;
-      }
-      void main() {
-        vec2 q = floor(gl_FragCoord.xy);
-        float dC = depthAt(q);
-        if (dC >= 1.0) {
-          pixel = vec4(0.0, 0.0, 0.0, 1.0);
-          return;
-        }
-        vec3 pos = garnetSsaoWorld(dC, q, inverseViewProjection, pixelSize, 1.0);
-        vec4 dLRDU = vec4(depthAt(q + vec2(-1.0, 0.0)), depthAt(q + vec2(1.0, 0.0)),
-                          depthAt(q + vec2(0.0, -1.0)), depthAt(q + vec2(0.0, 1.0)));
-        vec3 normal = garnetSsaoNormal(q, dC, dLRDU, pos, ssaoEye.xyz, inverseViewProjection, pixelSize, 1.0);
-        float pixelRadius = garnetSsaoPixelRadius(q, dC, pos, ssaoSettings.x, inverseViewProjection, pixelSize, 1.0);
-        float noise = garnetSsaoNoise(q);
-        int count = int(ssaoEye.w);
-        float occSum = 0.0;
-        for (int i = 0; i < 32; i++) {
-          if (i >= count) break;
-          float angle = (float(i) + noise) * (6.2831853 / float(count));
-          vec2 dir = vec2(cos(angle), sin(angle));
-          float maxOcc = 0.0;
-          for (int s = 1; s <= 2; s++) {
-            float stepPx = pixelRadius * (float(s) - 0.5 + 0.5 * fract(noise * 7.13 + float(i) * 0.37)) * 0.5;
-            vec2 sq = q + dir * max(stepPx, 1.0);
-            float sd = depthAt(sq);
-            if (sd >= 1.0) continue;
-            vec3 sp = garnetSsaoWorld(sd, sq, inverseViewProjection, pixelSize, 1.0);
-            maxOcc = max(maxOcc, garnetSsaoTap(sp, pos, normal, ssaoSettings.x, ssaoSettings.z));
-          }
-          occSum += maxOcc;
-        }
-        float ao = clamp((occSum / float(count)) * 2.0 * ssaoSettings.y, 0.0, 1.0);
-        if (ssaoSettings.w > 0.0) {
-          ao *= 1.0 - smoothstep(0.6 * ssaoSettings.w, ssaoSettings.w, length(pos - ssaoEye.xyz));
-        }
-        pixel = vec4(ao, 0.0, 0.0, 1.0);
-      }
-      GLSL
-
-    private SSAO_BLUR_FRAGMENT_3D = <<-GLSL
-      #version 330 core
-      uniform highp sampler2D depthImage;
-      uniform sampler2D aoImage;
-      uniform mat4 inverseViewProjection;
-      uniform vec4 ssaoEye;
-      uniform vec4 ssaoSettings;
-      uniform vec2 pixelSize;
-      out vec4 pixel;
-      #{Graphics::SSAO_GLSL}
-      float depthAt(vec2 q) {
-        ivec2 extent = textureSize(depthImage, 0);
-        return texelFetch(depthImage, clamp(ivec2(q), ivec2(0), extent - 1), 0).r;
-      }
-      float aoAt(vec2 q) {
-        ivec2 extent = textureSize(aoImage, 0);
-        return texelFetch(aoImage, clamp(ivec2(q), ivec2(0), extent - 1), 0).r;
-      }
-      void main() {
-        vec2 q = floor(gl_FragCoord.xy);
-        float dC = depthAt(q);
-        if (dC >= 1.0) discard;
-        vec3 pos = garnetSsaoWorld(dC, q, inverseViewProjection, pixelSize, 1.0);
-        float centerDist = length(pos - ssaoEye.xyz);
-        float depthSigma = max(ssaoSettings.x * 0.35, 0.05);
-        float sum = 0.0;
-        float total = 0.0;
-        for (int dy = -2; dy <= 2; dy++) {
-          for (int dx = -2; dx <= 2; dx++) {
-            vec2 nq = q + vec2(float(dx), float(dy));
-            float dn = depthAt(nq);
-            if (dn >= 1.0) continue;
-            vec3 pn = garnetSsaoWorld(dn, nq, inverseViewProjection, pixelSize, 1.0);
-            float dd = abs(length(pn - ssaoEye.xyz) - centerDist) / depthSigma;
-            float w = exp(-0.125 * float(dx * dx + dy * dy) - dd * dd);
-            sum += aoAt(nq) * w;
-            total += w;
-          }
-        }
-        float occlusion = clamp(sum / max(total, 1e-5), 0.0, 1.0);
-        if (occlusion <= 0.001) discard;
-        pixel = vec4(0.0, 0.0, 0.0, occlusion);
-      }
-      GLSL
 
     @batch_pool = Graphics::DrawBatch3D::Pool.new
 
@@ -603,42 +470,23 @@ module Garnet::OpenGL
       end
     end
 
+    private alias SsaoShaders = Graphics::Shaders::Ssao3D
+    private alias EdgeShaders = Graphics::Shaders::Edges3D
+
     # Computes raw horizon ambient occlusion into a scratch target, then
     # applies an edge-preserving bilateral blur blended onto the color buffer.
-    # Leaves texture units 6 and 7 unbound; `#paint_3d` rebinds the mesh textures afterwards.
+    # Uses texture units 0 and 2; `#paint_3d` rebinds the mesh textures afterwards.
     private def paint_ssao_3d(frame, ssao : Graphics::SSAO3D, depth : ::GL::Texture, scene_fbo : ::GL::Framebuffer) : Nil
       framebuffer = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
       LibGL.framebuffer_texture_2d(LibGL::FRAMEBUFFER, LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, 0_u32, 0)
-      raw_program = @ssao_program_3d ||= begin
-        vertex = ::GL::VertexShader.new(shader_source(EDGE_VERTEX_3D))
-        fragment = ::GL::FragmentShader.new(shader_source(SSAO_FRAGMENT_3D))
-        vertex.compile
-        fragment.compile
-        ::GL::Program.create([vertex.as(::GL::Shader), fragment.as(::GL::Shader)])
-      ensure
-        vertex.try &.delete
-        fragment.try &.delete
-      end
-      blur_program = @ssao_blur_program_3d ||= begin
-        vertex = ::GL::VertexShader.new(shader_source(EDGE_VERTEX_3D))
-        fragment = ::GL::FragmentShader.new(shader_source(SSAO_BLUR_FRAGMENT_3D))
-        vertex.compile
-        fragment.compile
-        ::GL::Program.create([vertex.as(::GL::Shader), fragment.as(::GL::Shader)])
-      ensure
-        vertex.try &.delete
-        fragment.try &.delete
-      end
-
+      raw_program = @ssao_program_3d ||= screen_program_3d(SsaoShaders::SSAO_VERTEX, SsaoShaders::SSAO_FRAGMENT, SsaoShaders::BINDINGS)
+      blur_program = @ssao_blur_program_3d ||= screen_program_3d(SsaoShaders::SSAO_VERTEX, SsaoShaders::SSAO_BLUR_FRAGMENT, SsaoShaders::BINDINGS)
       ao_tex = ssao_texture_3d(frame.target)
       ao_fbo = ::GL::Framebuffer.new
-      inverse = frame.inverse_view_projection
-      eye = frame.eye
-      settings = ssao.settings
-      px_w, px_h = 1_f32 / frame.target.width, 1_f32 / frame.target.height
-      tri_vao = (@edge_vao_3d ||= ::GL::VertexArray.new)
+      upload_screen_uniforms_3d(ssao.uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, 1_f32).bytes,
+        SsaoShaders::BINDINGS["ssao"])
       begin
-        # Pass 1A: raw GTAO into ao_tex
+        # Raw GTAO into ao_tex.
         ao_fbo.attach(ao_tex)
         raise Graphics::BackendError.new("Incomplete SSAO framebuffer") if CHECK_ERRORS && !ao_fbo.complete?
         raw_program.use
@@ -646,43 +494,21 @@ module Garnet::OpenGL
         @context.disable(LibGL::CULL_FACE)
         @context.depth_mask(0_u8)
         @context.disable(LibGL::BLEND)
-        @context.active_texture(LibGL::TEXTURE7)
-        depth.bind(::GL::Texture::Target::Texture2D)
-        @context.bind_sampler(7_u32, ::GL::Sampler.new(0_u32))
-        @context.uniform1i(raw_program.uniform_location("depthImage"), 7)
-        @context.uniform_matrix4fv(raw_program.uniform_location("inverseViewProjection"), 1, 0_u8, inverse.to_unsafe)
-        @context.uniform4f(raw_program.uniform_location("ssaoEye"), eye.x, eye.y, eye.z, ssao.samples.to_f32)
-        @context.uniform4f(raw_program.uniform_location("ssaoSettings"), settings[0], settings[1], settings[2], settings[3])
-        @context.uniform2f(raw_program.uniform_location("pixelSize"), px_w, px_h)
-        tri_vao.bind
+        bind_screen_texture_3d(SsaoShaders::BINDINGS["depthImage"], depth)
+        (@edge_vao_3d ||= ::GL::VertexArray.new).bind
         @context.draw_arrays(LibGL::TRIANGLES, 0, 3)
 
-        # Pass 1B: bilateral edge-preserving blur blended onto scene color
+        # Bilateral edge-preserving blur blended onto the scene color.
         framebuffer.bind_framebuffer(scene_fbo)
         blur_program.use
         @context.enable(LibGL::BLEND)
         @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
-        @context.active_texture(LibGL::TEXTURE7)
-        depth.bind(::GL::Texture::Target::Texture2D)
-        @context.bind_sampler(7_u32, ::GL::Sampler.new(0_u32))
-        @context.uniform1i(blur_program.uniform_location("depthImage"), 7)
-        @context.active_texture(LibGL::TEXTURE6)
-        ao_tex.bind(::GL::Texture::Target::Texture2D)
-        @context.bind_sampler(6_u32, ::GL::Sampler.new(0_u32))
-        @context.uniform1i(blur_program.uniform_location("aoImage"), 6)
-        @context.uniform_matrix4fv(blur_program.uniform_location("inverseViewProjection"), 1, 0_u8, inverse.to_unsafe)
-        @context.uniform4f(blur_program.uniform_location("ssaoEye"), eye.x, eye.y, eye.z, ssao.samples.to_f32)
-        @context.uniform4f(blur_program.uniform_location("ssaoSettings"), settings[0], settings[1], settings[2], settings[3])
-        @context.uniform2f(blur_program.uniform_location("pixelSize"), px_w, px_h)
+        bind_screen_texture_3d(SsaoShaders::BINDINGS["aoImage"], ao_tex)
         @context.draw_arrays(LibGL::TRIANGLES, 0, 3)
       ensure
         ao_fbo.delete
         framebuffer.bind_framebuffer(scene_fbo)
-        @context.active_texture(LibGL::TEXTURE7)
-        LibGL.bind_texture(LibGL::TEXTURE_2D, 0_u32)
-        @context.active_texture(LibGL::TEXTURE6)
-        LibGL.bind_texture(LibGL::TEXTURE_2D, 0_u32)
-        @context.active_texture(LibGL::TEXTURE0)
+        unbind_screen_textures_3d(SsaoShaders::BINDINGS)
         framebuffer.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0)
         @context.enable(LibGL::DEPTH_TEST)
         @context.depth_mask(1_u8)
@@ -695,42 +521,68 @@ module Garnet::OpenGL
     private def paint_edges_3d(frame, edges : Graphics::Edges3D, depth : ::GL::Texture) : Nil
       framebuffer = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
       LibGL.framebuffer_texture_2d(LibGL::FRAMEBUFFER, LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, 0_u32, 0)
-      program = @edge_program_3d ||= begin
-        vertex = ::GL::VertexShader.new(shader_source(EDGE_VERTEX_3D))
-        fragment = ::GL::FragmentShader.new(shader_source(EDGE_FRAGMENT_3D))
-        vertex.compile
-        fragment.compile
-        ::GL::Program.create([vertex.as(::GL::Shader), fragment.as(::GL::Shader)])
-      ensure
-        vertex.try &.delete
-        fragment.try &.delete
-      end
+      program = @edge_program_3d ||= screen_program_3d(EdgeShaders::EDGES_VERTEX, EdgeShaders::EDGES_FRAGMENT, EdgeShaders::BINDINGS)
+      block = edges.uniforms(frame.inverse_view_projection, frame.eye, frame.outline_scale, frame.target.width, frame.target.height, 1_f32)
+      upload_screen_uniforms_3d(block.bytes, EdgeShaders::BINDINGS["edges"])
       program.use
       @context.disable(LibGL::DEPTH_TEST)
       @context.disable(LibGL::CULL_FACE)
       @context.depth_mask(0_u8)
       @context.enable(LibGL::BLEND)
-      @context.active_texture(LibGL::TEXTURE7)
-      depth.bind(::GL::Texture::Target::Texture2D)
-      @context.bind_sampler(7_u32, ::GL::Sampler.new(0_u32))
-      @context.uniform1i(program.uniform_location("depthImage"), 7)
-      inv_vp = frame.inverse_view_projection
-      @context.uniform_matrix4fv(program.uniform_location("inverseViewProjection"), 1, 0_u8, inv_vp.to_unsafe)
-      eye = frame.eye
-      @context.uniform4f(program.uniform_location("edgeEye"), eye.x, eye.y, eye.z, edges.depth_step)
-      settings = edges.settings(frame.outline_scale)
-      @context.uniform4f(program.uniform_location("edgeSettings"), settings[0], settings[1], settings[2], settings[3])
-      color = edges.premultiplied
-      @context.uniform4f(program.uniform_location("edgeColor"), color[0], color[1], color[2], color[3])
-      @context.uniform2f(program.uniform_location("pixelSize"), 1_f32 / frame.target.width, 1_f32 / frame.target.height)
+      bind_screen_texture_3d(EdgeShaders::BINDINGS["depthImage"], depth)
       (@edge_vao_3d ||= ::GL::VertexArray.new).bind
       @context.draw_arrays(LibGL::TRIANGLES, 0, 3)
-      LibGL.bind_texture(LibGL::TEXTURE_2D, 0_u32)
-      @context.active_texture(LibGL::TEXTURE0)
+      unbind_screen_textures_3d(EdgeShaders::BINDINGS)
       framebuffer.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0)
       @context.enable(LibGL::DEPTH_TEST)
       @context.depth_mask(1_u8)
       reset_draw_state_3d
+    end
+
+    # Links a full-screen pass from generated entries, binding each
+    # `garnet_block<n>` to uniform binding n and each `garnet_sampler<n>` to
+    # texture unit n.
+    private def screen_program_3d(vertex_entry, fragment_entry, bindings : Hash(String, Int32)) : ::GL::Program
+      vertex = ::GL::VertexShader.new(profile.gles? ? vertex_entry.essl : vertex_entry.glsl)
+      fragment = ::GL::FragmentShader.new(profile.gles? ? fragment_entry.essl : fragment_entry.glsl)
+      vertex.compile
+      fragment.compile
+      program = ::GL::Program.create([vertex.as(::GL::Shader), fragment.as(::GL::Shader)])
+      program.use
+      bindings.each_value do |binding|
+        index = program.get_uniform_block_index("garnet_block#{binding}".to_unsafe)
+        program.uniform_block_binding(index, binding.to_u32) unless index == UInt32::MAX
+        location = program.uniform_location("garnet_sampler#{binding}")
+        @context.uniform1i(location, binding) if location >= 0
+      end
+      ::GL::Program.unuse
+      program
+    ensure
+      vertex.try &.delete
+      fragment.try &.delete
+    end
+
+    # Uploads a full-screen pass's uniform block and binds it at *binding*.
+    private def upload_screen_uniforms_3d(bytes : Bytes, binding : Int32) : Nil
+      buffer = @screen_uniforms_3d ||= ::GL::Buffer.new
+      uniform = ::GL::Buffer::Target::Uniform
+      uniform.bind_buffer(buffer)
+      uniform.buffer_data(LibC::SSizeT.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
+      uniform.bind_buffer_base(binding.to_u32, buffer)
+    end
+
+    private def bind_screen_texture_3d(unit : Int32, texture : ::GL::Texture) : Nil
+      @context.active_texture(LibGL::TEXTURE0 + unit.to_u32)
+      texture.bind(::GL::Texture::Target::Texture2D)
+      @context.bind_sampler(unit.to_u32, ::GL::Sampler.new(0_u32))
+    end
+
+    private def unbind_screen_textures_3d(bindings : Hash(String, Int32)) : Nil
+      bindings.each_value do |unit|
+        @context.active_texture(LibGL::TEXTURE0 + unit.to_u32)
+        LibGL.bind_texture(LibGL::TEXTURE_2D, 0_u32)
+      end
+      @context.active_texture(LibGL::TEXTURE0)
     end
 
     private def close_3d : Nil
@@ -738,6 +590,7 @@ module Garnet::OpenGL
       @edge_vao_3d.try &.delete
       @ssao_program_3d.try &.delete
       @ssao_blur_program_3d.try &.delete
+      @screen_uniforms_3d.try &.delete
       @ssao_3d.each_value(&.delete)
       @ssao_3d.clear
       @depth_3d.each_value(&.delete)

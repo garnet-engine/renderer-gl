@@ -11,6 +11,9 @@ module Garnet::OpenGL
     @ssao_program_3d : ::GL::Program?
     @ssao_blur_program_3d : ::GL::Program?
     @ssao_3d = {} of Tuple(Int32, Int32) => ::GL::Texture
+    # Multisampled color and depth renderbuffers by extent, sample count and format.
+    @msaa_3d = {} of Tuple(Int32, Int32, Int32, Graphics::ColorFormat) => Tuple(UInt32, UInt32)
+    @max_samples_3d : Int32? = nil
     @uniform_buffer_3d : ::GL::Buffer?
     @screen_uniforms_3d : ::GL::Buffer?
     @uniforms_3d = Graphics::Mesh3DUniforms.new
@@ -41,6 +44,7 @@ module Garnet::OpenGL
         raise ArgumentError.new("3D render target exceeds device limit") if target.width > maximum || target.height > maximum
         output = destination ? prepare(destination).handle : ::GL::Texture.new
         framebuffer = ::GL::Framebuffer.new
+        samples = msaa_samples_3d(frame)
         begin
           if !destination && target.format.hdr?
             output.bind(::GL::Texture::Target::Texture2D) do
@@ -50,11 +54,16 @@ module Garnet::OpenGL
           elsif !destination
             output.rgba8(target.width, target.height)
           end
-          framebuffer.attach(output)
-          framebuffer_target = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
-          framebuffer_target.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth_3d(target), 0)
+          if samples > 1
+            attach_msaa_3d(framebuffer, target, samples)
+          else
+            framebuffer.attach(output)
+            framebuffer_target = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
+            framebuffer_target.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth_3d(target), 0)
+          end
           raise Graphics::BackendError.new("Incomplete 3D graphics framebuffer") if CHECK_ERRORS && !framebuffer.complete?
-          paint_3d(frame, draws, shadow, specular, bound, cascades, depth_3d(target), framebuffer)
+          paint_3d(frame, draws, shadow, specular, bound, cascades, depth_3d(target), framebuffer, samples > 1)
+          resolve_color_3d(target, framebuffer, output) if samples > 1
           check_error
           return destination if destination
           info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
@@ -67,6 +76,92 @@ module Garnet::OpenGL
           ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
           framebuffer.delete
         end
+      end
+    end
+
+    # The sample count *frame* renders with: its `Graphics::Frame3D#msaa`,
+    # lowered to the device's `GL_MAX_SAMPLES`.
+    private def msaa_samples_3d(frame : Graphics::Frame3D) : Int32
+      requested = frame.msaa
+      return 1 if requested == 1
+      limit = @max_samples_3d ||= @context.integer(LibGL::MAX_SAMPLES)
+      Graphics::RenderTarget.supported_msaa(requested) { |count| count <= limit }
+    end
+
+    # Attaches multisampled color and depth renderbuffers for *target* to
+    # *framebuffer*, binding it. `#resolve_color_3d` resolves the color.
+    private def attach_msaa_3d(framebuffer : ::GL::Framebuffer, target : Graphics::RenderTarget, samples : Int32) : Nil
+      color, depth = msaa_buffers_3d(target, samples)
+      ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).bind_framebuffer(framebuffer)
+      LibGL.framebuffer_renderbuffer(LibGL::FRAMEBUFFER, LibGL::COLOR_ATTACHMENT0, LibGL::RENDERBUFFER, color)
+      LibGL.framebuffer_renderbuffer(LibGL::FRAMEBUFFER, LibGL::DEPTH_ATTACHMENT, LibGL::RENDERBUFFER, depth)
+    end
+
+    private def msaa_buffers_3d(target : Graphics::RenderTarget, samples : Int32) : Tuple(UInt32, UInt32)
+      key = {target.width, target.height, samples, target.format}
+      if existing = @msaa_3d[key]?
+        return existing
+      end
+      ids = StaticArray(UInt32, 2).new(0_u32)
+      LibGL.gen_renderbuffers(2, ids.to_unsafe)
+      begin
+        color_format = target.format.hdr? ? LibGL::RGBA16F : LibGL::RGBA8
+        {color_format, LibGL::DEPTH_COMPONENT24}.each_with_index do |format, index|
+          LibGL.bind_renderbuffer(LibGL::RENDERBUFFER, ids[index])
+          LibGL.renderbuffer_storage_multisample(LibGL::RENDERBUFFER, samples, format, target.width, target.height)
+        end
+        LibGL.bind_renderbuffer(LibGL::RENDERBUFFER, 0_u32)
+        check_error
+      rescue error
+        LibGL.delete_renderbuffers(2, ids.to_unsafe)
+        raise error
+      end
+      # Bounded like the depth attachments when callers resize their targets.
+      if @msaa_3d.size >= 2
+        _, oldest = @msaa_3d.shift
+        delete_renderbuffers_3d(oldest)
+      end
+      @msaa_3d[key] = {ids[0], ids[1]}
+    end
+
+    private def delete_renderbuffers_3d(buffers : Tuple(UInt32, UInt32)) : Nil
+      ids = StaticArray[buffers[0], buffers[1]]
+      LibGL.delete_renderbuffers(2, ids.to_unsafe)
+    end
+
+    # Resolves the multisampled color of *scene_fbo* into *output*.
+    private def resolve_color_3d(target : Graphics::RenderTarget, scene_fbo : ::GL::Framebuffer, output : ::GL::Texture) : Nil
+      blit_3d(target, scene_fbo, LibGL::COLOR_BUFFER_BIT) do |draw_target|
+        draw_target.framebuffer_texture2_d(LibGL::COLOR_ATTACHMENT0, LibGL::TEXTURE_2D, output, 0)
+      end
+    end
+
+    # Resolves the multisampled depth of *scene_fbo* into the single-sampled
+    # *depth* texture that SSAO and edge lines read.
+    private def resolve_depth_3d(target : Graphics::RenderTarget, scene_fbo : ::GL::Framebuffer, depth : ::GL::Texture) : Nil
+      blit_3d(target, scene_fbo, LibGL::DEPTH_BUFFER_BIT) do |draw_target|
+        draw_target.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0)
+      end
+    end
+
+    # Blits *mask* from *scene_fbo* into a scratch framebuffer the block
+    # attaches its destination to, then rebinds *scene_fbo*. Blitting from a
+    # multisampled framebuffer resolves it.
+    private def blit_3d(target : Graphics::RenderTarget, scene_fbo : ::GL::Framebuffer, mask : UInt32,
+                        & : ::GL::FramebufferTarget ->) : Nil
+      copy_fbo = ::GL::Framebuffer.new
+      begin
+        read_target = ::GL::FramebufferTarget.new(LibGL::READ_FRAMEBUFFER)
+        draw_target = ::GL::FramebufferTarget.new(LibGL::DRAW_FRAMEBUFFER)
+        read_target.bind_framebuffer(scene_fbo)
+        draw_target.bind_framebuffer(copy_fbo)
+        yield draw_target
+        @context.blit_framebuffer(0, 0, target.width, target.height, 0, 0, target.width, target.height,
+          mask, LibGL::NEAREST)
+        check_error
+      ensure
+        ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).bind_framebuffer(scene_fbo)
+        copy_fbo.delete
       end
     end
 
@@ -96,9 +191,13 @@ module Garnet::OpenGL
       depth
     end
 
-    private def paint_3d(frame, draws, shadow_texture, specular, bound, cascades, depth, scene_fbo)
+    # Paints *frame* into *scene_fbo*. With *multisampled*, the framebuffer
+    # holds multisampled renderbuffers and *depth* receives a resolve of the
+    # opaque depth for the passes that read it.
+    private def paint_3d(frame, draws, shadow_texture, specular, bound, cascades, depth, scene_fbo, multisampled = false)
       vao = @vao_3d ||= ::GL::VertexArray.new
       @context.disable(0x8DB9_u32) unless profile.gles?
+      @context.enable(LibGL::MULTISAMPLE) if multisampled && !profile.gles?
       @context.disable(LibGL::SCISSOR_TEST)
       @context.enable(LibGL::DEPTH_TEST)
       @context.depth_func(LibGL::LESS)
@@ -137,10 +236,11 @@ module Garnet::OpenGL
       {first, last}.each_with_index do |phase, index|
         if index == 1
           next unless edges || ssao || needs_scene_depth
-          paint_ssao_3d(frame, ssao, depth, scene_fbo) if ssao
-          paint_edges_3d(frame, edges, depth) if edges
+          resolve_depth_3d(frame.target, scene_fbo, depth) if multisampled && (ssao || edges)
+          paint_ssao_3d(frame, ssao, depth, scene_fbo, !multisampled) if ssao
+          paint_edges_3d(frame, edges, depth, !multisampled) if edges
           if needs_scene_depth
-            sd_tex = snapshot_scene_depth_3d(frame.target, depth, scene_fbo)
+            sd_tex = snapshot_scene_depth_3d(frame.target, scene_fbo)
             unit = Graphics::Shaders::Mesh3D::BINDINGS["sceneDepthImage"].to_u32
             @context.active_texture(LibGL::TEXTURE0 + unit)
             sd_tex.bind(::GL::Texture::Target::Texture2D)
@@ -425,24 +525,11 @@ module Garnet::OpenGL
     end
 
     # Copies the opaque depth attachment into a separate texture so blended
-    # draws can sample scene depth without a framebuffer feedback loop.
-    private def snapshot_scene_depth_3d(target : Graphics::RenderTarget, depth : ::GL::Texture,
-                                        scene_fbo : ::GL::Framebuffer) : ::GL::Texture
+    # draws can sample scene depth without a framebuffer feedback loop. A
+    # multisampled attachment resolves in the copy.
+    private def snapshot_scene_depth_3d(target : Graphics::RenderTarget, scene_fbo : ::GL::Framebuffer) : ::GL::Texture
       copy = scene_depth_3d(target)
-      copy_fbo = ::GL::Framebuffer.new
-      begin
-        read_target = ::GL::FramebufferTarget.new(LibGL::READ_FRAMEBUFFER)
-        draw_target = ::GL::FramebufferTarget.new(LibGL::DRAW_FRAMEBUFFER)
-        read_target.bind_framebuffer(scene_fbo)
-        draw_target.bind_framebuffer(copy_fbo)
-        draw_target.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, copy, 0)
-        @context.blit_framebuffer(0, 0, target.width, target.height, 0, 0, target.width, target.height,
-          LibGL::DEPTH_BUFFER_BIT, LibGL::NEAREST)
-        check_error
-      ensure
-        ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).bind_framebuffer(scene_fbo)
-        copy_fbo.delete
-      end
+      resolve_depth_3d(target, scene_fbo, copy)
       copy
     end
 
@@ -476,9 +563,11 @@ module Garnet::OpenGL
     # Computes raw horizon ambient occlusion into a scratch target, then
     # applies an edge-preserving bilateral blur blended onto the color buffer.
     # Uses texture units 0 and 2; `#paint_3d` rebinds the mesh textures afterwards.
-    private def paint_ssao_3d(frame, ssao : Graphics::SSAO3D, depth : ::GL::Texture, scene_fbo : ::GL::Framebuffer) : Nil
+    # With *attached*, *depth* is the scene's depth attachment, detached
+    # while it is read; otherwise it is a resolved copy.
+    private def paint_ssao_3d(frame, ssao : Graphics::SSAO3D, depth : ::GL::Texture, scene_fbo : ::GL::Framebuffer, attached = true) : Nil
       framebuffer = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
-      LibGL.framebuffer_texture_2d(LibGL::FRAMEBUFFER, LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, 0_u32, 0)
+      LibGL.framebuffer_texture_2d(LibGL::FRAMEBUFFER, LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, 0_u32, 0) if attached
       raw_program = @ssao_program_3d ||= screen_program_3d(SsaoShaders::SSAO_VERTEX, SsaoShaders::SSAO_FRAGMENT, SsaoShaders::BINDINGS)
       blur_program = @ssao_blur_program_3d ||= screen_program_3d(SsaoShaders::SSAO_VERTEX, SsaoShaders::SSAO_BLUR_FRAGMENT, SsaoShaders::BINDINGS)
       ao_tex = ssao_texture_3d(frame.target)
@@ -509,18 +598,19 @@ module Garnet::OpenGL
         ao_fbo.delete
         framebuffer.bind_framebuffer(scene_fbo)
         unbind_screen_textures_3d(SsaoShaders::BINDINGS)
-        framebuffer.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0)
+        framebuffer.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0) if attached
         @context.enable(LibGL::DEPTH_TEST)
         @context.depth_mask(1_u8)
         reset_draw_state_3d
       end
     end
 
-    # Blends edge lines over the color attachment. The depth texture is
-    # detached while it is read, then reattached for the draws that follow.
-    private def paint_edges_3d(frame, edges : Graphics::Edges3D, depth : ::GL::Texture) : Nil
+    # Blends edge lines over the color attachment. With *attached*, the depth
+    # texture is detached while it is read, then reattached for the draws
+    # that follow; otherwise it is a resolved copy of multisampled depth.
+    private def paint_edges_3d(frame, edges : Graphics::Edges3D, depth : ::GL::Texture, attached = true) : Nil
       framebuffer = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
-      LibGL.framebuffer_texture_2d(LibGL::FRAMEBUFFER, LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, 0_u32, 0)
+      LibGL.framebuffer_texture_2d(LibGL::FRAMEBUFFER, LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, 0_u32, 0) if attached
       program = @edge_program_3d ||= screen_program_3d(EdgeShaders::EDGES_VERTEX, EdgeShaders::EDGES_FRAGMENT, EdgeShaders::BINDINGS)
       block = edges.uniforms(frame.inverse_view_projection, frame.eye, frame.outline_scale, frame.target.width, frame.target.height, 1_f32)
       upload_screen_uniforms_3d(block.bytes, EdgeShaders::BINDINGS["edges"])
@@ -533,7 +623,7 @@ module Garnet::OpenGL
       (@edge_vao_3d ||= ::GL::VertexArray.new).bind
       @context.draw_arrays(LibGL::TRIANGLES, 0, 3)
       unbind_screen_textures_3d(EdgeShaders::BINDINGS)
-      framebuffer.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0)
+      framebuffer.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0) if attached
       @context.enable(LibGL::DEPTH_TEST)
       @context.depth_mask(1_u8)
       reset_draw_state_3d
@@ -595,6 +685,8 @@ module Garnet::OpenGL
       @ssao_3d.clear
       @depth_3d.each_value(&.delete)
       @depth_3d.clear
+      @msaa_3d.each_value { |buffers| delete_renderbuffers_3d(buffers) }
+      @msaa_3d.clear
       @scene_depth_3d.each_value(&.delete)
       @scene_depth_3d.clear
       if vao = @vao_3d

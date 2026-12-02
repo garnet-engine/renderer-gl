@@ -43,6 +43,23 @@ Asynchronous fences, cross-device transfers, hard residency budgets and dedicate
 
 The `garnet-renderer-gl/systems/render` producer renders these descriptions and presents the resulting texture through its GLFW host. The migrated card example supplies a centered view explicitly. No global GLFW initialization or hidden renderer creation occurs on require.
 
+## Compressed and HDR textures
+
+Precomputed textures (KTX2 files from the texture importer, `.hdr`/`.exr`
+environment maps; see [graphics](../graphics/README.md#compressed-and-hdr-textures))
+upload their stored levels with `glCompressedTexImage2D` (or as `RGBA16F`
+half floats). `renderer.supports?(format)` reports what the context samples:
+S3TC (`BC1`, `BC3`) with `GL_EXT_texture_compression_s3tc` (plus an sRGB
+S3TC extension on GLES/WebGL), RGTC (`BC4`, `BC5`) on desktop GL or with
+`GL_EXT_texture_compression_rgtc`, BPTC (`BC7`) on GL 4.2+ or with
+`GL_ARB/EXT_texture_compression_bptc`, and ASTC with
+`GL_KHR_texture_compression_astc_ldr` (GLES 3.2, WebGL's
+`WEBGL_compressed_texture_astc`). Other formats are decoded to RGBA8 on the
+CPU before upload, so they draw the same everywhere: macOS's OpenGL 4.1, for
+instance, samples BC1-BC5 natively and decodes BC7 and ASTC.
+`spec/texture_formats_spec.cr` compares each format's drawn mip levels with
+its CPU decoding.
+
 ## 3D multisampling
 
 A `Frame3D` whose target has `RenderTarget#msaa` above 1 (see the [shared 3D contract](../graphics/README.md#depth-tested-scenes)) renders into multisampled color and `DEPTH_COMPONENT24` renderbuffers, and a `glBlitFramebuffer` resolves the color into the returned texture. Before SSAO and edge lines, a blit resolves depth into the single-sampled depth texture they read. The scene-depth copy for soft materials resolves the same way. The count is lowered to `GL_MAX_SAMPLES`. With 1 sample, frames keep the single-sampled path, with no renderbuffers or blits. OpenGL ES 3 and WebGL2 support the same renderbuffers and blits.

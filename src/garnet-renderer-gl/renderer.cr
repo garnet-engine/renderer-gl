@@ -199,6 +199,7 @@ module Garnet::OpenGL
     @context : ::GL::Context
     @closed = false
     @max_anisotropy = 1_f32
+    @texture_formats = Set(Graphics::TextureFormat).new
     @max_texture_size = 0
     @max_renderbuffer_size = 0
     @owner = Thread.current
@@ -247,6 +248,7 @@ module Garnet::OpenGL
       @program = screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, Draw2DShaders::DRAW2D_FRAGMENT, Draw2DShaders::BINDINGS)
       @vao = ::GL::VertexArray.new
       @max_anisotropy = detect_anisotropy(major, minor)
+      @texture_formats = detect_texture_formats(major, minor)
       @max_texture_size = @context.integer(LibGL::MAX_TEXTURE_SIZE)
       @max_renderbuffer_size = @context.integer(LibGL::MAX_RENDERBUFFER_SIZE)
       check_error
@@ -280,6 +282,60 @@ module Garnet::OpenGL
       @context.get_floatv(LibGL::MAX_TEXTURE_MAX_ANISOTROPY, pointerof(value))
       check_error
       value < 1_f32 ? 1_f32 : value
+    end
+
+    # Whether this context samples *format* natively (sRGB variants
+    # included). Textures in other formats are decoded to RGBA8 on the CPU
+    # when prepared: BC7 on macOS's OpenGL 4.1, ASTC on most desktops.
+    def supports?(format : Graphics::TextureFormat) : Bool
+      @texture_formats.includes?(format)
+    end
+
+    # The formats the context samples, from its version and extensions
+    # (desktop, GLES and the WebGL names Emscripten reports).
+    private def detect_texture_formats(major : Int32, minor : Int32) : Set(Graphics::TextureFormat)
+      extensions = Set(String).new
+      @context.integer(LibGL::NUM_EXTENSIONS).times do |index|
+        name = @context.get_stringi(LibGL::EXTENSIONS, index.to_u32)
+        extensions << String.new(name) unless name.null?
+      end
+      has = ->(names : Array(String)) { names.any? { |name| extensions.includes?(name) } }
+      desktop = !profile.gles?
+      formats = Set{Graphics::TextureFormat::RGBA8, Graphics::TextureFormat::RGBA16F}
+      # Desktop GL has sRGB textures (EXT_texture_sRGB) in core; GLES and
+      # WebGL need an extension for sRGB S3TC.
+      s3tc = has.call(["GL_EXT_texture_compression_s3tc", "GL_WEBGL_compressed_texture_s3tc"]) &&
+             (desktop || has.call(["GL_EXT_texture_compression_s3tc_srgb", "GL_WEBGL_compressed_texture_s3tc_srgb"]))
+      formats.concat({Graphics::TextureFormat::BC1, Graphics::TextureFormat::BC3}) if s3tc
+      if desktop || has.call(["GL_EXT_texture_compression_rgtc", "GL_ARB_texture_compression_rgtc"])
+        formats.concat({Graphics::TextureFormat::BC4, Graphics::TextureFormat::BC5})
+      end
+      if (desktop && (major > 4 || (major == 4 && minor >= 2))) ||
+         has.call(["GL_ARB_texture_compression_bptc", "GL_EXT_texture_compression_bptc"])
+        formats << Graphics::TextureFormat::BC7
+      end
+      if (profile.gles? && (major > 3 || (major == 3 && minor >= 2))) ||
+         has.call(["GL_KHR_texture_compression_astc_ldr", "GL_WEBGL_compressed_texture_astc"])
+        Graphics::TextureFormat.each { |format| formats << format if format.astc? }
+      end
+      formats
+    end
+
+    # The internal format of *format*, its sRGB variant when *srgb* and it
+    # has one.
+    private def internal_format(format : Graphics::TextureFormat, srgb : Bool) : UInt32
+      case format
+      when .rgba8?    then srgb ? LibGL::SRGB8_ALPHA8 : LibGL::RGBA8
+      when .rgba16_f? then LibGL::RGBA16F
+      when .bc1?      then srgb ? 0x8C4D_u32 : 0x83F1_u32 # (S)RGB(_ALPHA)_S3TC_DXT1
+      when .bc3?      then srgb ? 0x8C4F_u32 : 0x83F3_u32 # (S)RGB(_ALPHA)_S3TC_DXT5
+      when .bc4?      then 0x8DBB_u32                     # RED_RGTC1
+      when .bc5?      then 0x8DBD_u32                     # RG_RGTC2
+      when .bc7?      then srgb ? 0x8E8D_u32 : 0x8E8C_u32 # (SRGB_ALPHA|RGBA)_BPTC_UNORM
+      else
+        index = (format.value - Graphics::TextureFormat::ASTC4x4.value).to_u32
+        (srgb ? 0x93D0_u32 : 0x93B0_u32) + index # (SRGB8_ALPHA8|RGBA)_ASTC_WxH_KHR
+      end
     end
 
     # GL minification filter combining *filter* with *mip* sampling.
@@ -938,6 +994,7 @@ module Garnet::OpenGL
     end
 
     private def prepare_source(source : Content::Source, resource) : NativeTexture
+      return prepare_levels(resource) if resource.layout
       decoder = resource.decoder || raise ArgumentError.new("Byte content requires an image decoder")
       image = source.open { |io| decoder.decode(io) }
       info = Graphics::ImageInfo.new(image.width, image.height, image.row_stride, image.color_space, image.alpha_mode)
@@ -963,6 +1020,42 @@ module Garnet::OpenGL
       rescue error
         name.try(&.delete)
         raise error
+      end
+    end
+
+    # Uploads a precomputed texture's stored levels (block-compressed or
+    # half-float), decoding them to RGBA8 first when the context lacks the
+    # format.
+    private def prepare_levels(resource : Graphics::TextureResource) : NativeTexture
+      data = Graphics.upload_data(resource) { |format| supports?(format) }
+      if data.width > @max_texture_size || data.height > @max_texture_size
+        raise ArgumentError.new("Image exceeds device texture limit")
+      end
+      name = ::GL::Texture.new
+      begin
+        format = internal_format(data.format, resource.info.color_space.srgb?)
+        name.bind(::GL::Texture::Target::Texture2D) do
+          @context.pixel_storei(LibGL::UNPACK_ALIGNMENT, 1)
+          @context.pixel_storei(LibGL::UNPACK_ROW_LENGTH, 0)
+          data.levels.each_with_index do |level, index|
+            upload_level(data.format, format, index, data.level_width(index), data.level_height(index), level)
+          end
+        end
+        check_error
+        track(name, resource.info, levels: data.levels.size)
+      rescue error
+        name.delete
+        raise error
+      end
+    end
+
+    private def upload_level(format : Graphics::TextureFormat, internal : UInt32, level : Int32, width : Int32, height : Int32, bytes : Bytes) : Nil
+      pointer = bytes.to_unsafe.as(Void*)
+      if format.compressed?
+        LibGL.compressed_tex_image_2d(LibGL::TEXTURE_2D, level, internal, width, height, 0, bytes.size, pointer)
+      else
+        type = format.hdr? ? LibGL::HALF_FLOAT : LibGL::UNSIGNED_BYTE
+        LibGL.tex_image_2d(LibGL::TEXTURE_2D, level, internal.to_i32, width, height, 0, LibGL::RGBA, type, pointer)
       end
     end
 

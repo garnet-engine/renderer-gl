@@ -347,7 +347,7 @@ module Garnet::OpenGL
         flags = StaticArray(Float32, 4).new do |index|
           material.physical_maps[index].try { |map| prepare(map.texture).bottom_up? ? -1_f32 : 1_f32 } || 0_f32
         end
-        bytes = @uniforms_3d.draw(batch, uvs: !mesh.uvs.nil?, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
+        bytes = @uniforms_3d.draw(batch, uvs: !mesh.uvs.nil?, uv_sets: mesh.uv_set_count, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
           premultiplied: resolved.info.alpha_mode.premultiplied?, base_bottom_up: resolved.bottom_up?, map_flags: flags,
           outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
           scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, 1_f32])
@@ -380,7 +380,7 @@ module Garnet::OpenGL
 
     # State last sent while painting one frame. Draw calls only resend what
     # changed: geometry bindings, material textures, blend and cull state.
-    @state_mesh : Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)? = nil
+    @state_mesh : Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)? = nil
     @state_index_offset = 0
     @state_material : Graphics::Material3D? = nil
     @state_blend : Tuple(Graphics::Alpha3D, Bool)? = nil
@@ -420,7 +420,8 @@ module Garnet::OpenGL
       skin = draw.skin
       key = {Graphics.cache_key(mesh.positions), mesh.uvs.try { |v| Graphics.cache_key(v) } || 0_u64,
              mesh.normals.try { |v| Graphics.cache_key(v) } || 0_u64, mesh.colors.try { |v| Graphics.cache_key(v) } || 0_u64,
-             Graphics.cache_key(mesh.indices), skin.try { |v| Graphics.cache_key(v.binding) } || 0_u64}
+             Graphics.cache_key(mesh.indices), skin.try { |v| Graphics.cache_key(v.binding) } || 0_u64,
+             uv_set_key_3d(mesh, 1), uv_set_key_3d(mesh, 2), uv_set_key_3d(mesh, 3)}
       unless @state_mesh == key
         pos_slice = upload(mesh.positions, @floats)
         vao.attribute_buffer(0_u32, pos_slice.buffer, 3, LibGL::FLOAT, offset: pos_slice.offset)
@@ -429,6 +430,9 @@ module Garnet::OpenGL
         bind_attribute_3d(vao, 3_u32, skin.try(&.binding.joints), 4)
         bind_attribute_3d(vao, 4_u32, skin.try(&.binding.weights), 4)
         bind_attribute_3d(vao, 5_u32, mesh.colors, 4)
+        # UV sets 1-3 sit at locations 6-8; meshes without them leave the
+        # arrays disabled, so they cost nothing.
+        3.times { |index| bind_attribute_3d(vao, 6_u32 + index, mesh.uv_set(index + 1), 2) }
         idx_slice = upload(mesh.indices, @indices)
         vao.index_buffer = idx_slice.buffer
         @state_index_offset = idx_slice.offset
@@ -487,6 +491,10 @@ module Garnet::OpenGL
         object.parameterf(LibGL::TEXTURE_MAX_ANISOTROPY, anisotropy(settings.anisotropy)) if @max_anisotropy > 1_f32
         object
       end
+    end
+
+    private def uv_set_key_3d(mesh : Graphics::Mesh3D, index : Int32) : UInt64
+      mesh.uv_set(index).try { |stream| Graphics.cache_key(stream) } || 0_u64
     end
 
     private def bind_attribute_3d(vao, location, stream, count) : Nil

@@ -38,3 +38,51 @@ jobs:
 
       - name: Run specs
         run: xvfb-run -a env CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      GLFW_VERSION: "3.4"
+      MESA_VERSION: "26.3.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.19.1
+
+      - name: Install GLFW
+        run: |
+          curl -fsSL -o glfw.zip "https://github.com/glfw/glfw/releases/download/${GLFW_VERSION}/glfw-${GLFW_VERSION}.bin.WIN64.zip"
+          unzip -q glfw.zip -d "$RUNNER_TEMP"
+          glfw_lib="$RUNNER_TEMP/glfw-${GLFW_VERSION}.bin.WIN64/lib-vc2022"
+          echo "CRYSTAL_LIBRARY_PATH=$(crystal env CRYSTAL_LIBRARY_PATH);$(cygpath -w "$glfw_lib")" >> "$GITHUB_ENV"
+          echo "$glfw_lib" >> "$GITHUB_PATH"
+
+      # The runners have no GPU and Windows' own opengl32.dll stops at
+      # OpenGL 1.1. Mesa's llvmpipe opengl32.dll, placed beside the
+      # executable, provides a software OpenGL 4.5 context.
+      - name: Install Mesa llvmpipe
+        run: |
+          curl -fsSL -o mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/${MESA_VERSION}/mesa3d-${MESA_VERSION}-release-msvc.7z"
+          7z x -y -o"$RUNNER_TEMP/mesa" mesa.7z > /dev/null
+
+      # LibSTBImage's postinstall runs `make`; the specs built here don't
+      # link it (only garnet-graphics-stb, a development dependency, does).
+      - name: Install shards
+        run: shards install --skip-postinstall
+
+      # spec/gles needs an EGL/GLES 3 driver; the desktop specs open
+      # OpenGL 3.3 core contexts through GLFW and Mesa.
+      - name: Run specs against Mesa llvmpipe
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          mkdir -p bin
+          cp "$RUNNER_TEMP"/mesa/x64/*.dll bin/
+          CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal build spec/*_spec.cr -o bin/spec.exe
+          ./bin/spec.exe

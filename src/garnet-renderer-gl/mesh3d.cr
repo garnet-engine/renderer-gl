@@ -366,7 +366,7 @@ module Garnet::OpenGL
       uniform.bind_buffer(buffer)
       bytes = staged.to_slice
       # Orphan the previous storage so the upload never waits on the GPU.
-      uniform.buffer_data(LibC::SSizeT.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
+      uniform.buffer_data(LibGL::IntPtr.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
     end
 
     private def align_uniforms_3d(io : IO::Memory) : Int32
@@ -437,9 +437,9 @@ module Garnet::OpenGL
       offset, parameter_offset = @uniform_offsets_3d[batch]
       uniform = ::GL::Buffer::Target::Uniform
       buffer = @uniform_buffer_3d || raise Graphics::BackendError.new("3D uniforms were not staged")
-      uniform.bind_buffer_range(DRAW_BINDING_3D, buffer, LibC::SSizeT.new(offset), LibC::SSizeT.new(Graphics::Shaders::Mesh3D::Draw3D::SIZE))
+      uniform.bind_buffer_range(DRAW_BINDING_3D, buffer, LibGL::IntPtr.new(offset), LibGL::IntPtr.new(Graphics::Shaders::Mesh3D::Draw3D::SIZE))
       if (start = parameter_offset) && (fragment = material.program)
-        uniform.bind_buffer_range(PARAMETER_BINDING_3D, buffer, LibC::SSizeT.new(start), LibC::SSizeT.new(fragment.parameter_size))
+        uniform.bind_buffer_range(PARAMETER_BINDING_3D, buffer, LibGL::IntPtr.new(start), LibGL::IntPtr.new(fragment.parameter_size))
       end
       unless @state_material == material
         resolved = prepare(material.texture || Graphics::Drawing.white)
@@ -697,7 +697,7 @@ module Garnet::OpenGL
       buffer = @screen_uniforms_3d ||= ::GL::Buffer.new
       uniform = ::GL::Buffer::Target::Uniform
       uniform.bind_buffer(buffer)
-      uniform.buffer_data(LibC::SSizeT.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
+      uniform.buffer_data(LibGL::IntPtr.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
       uniform.bind_buffer_base(binding.to_u32, buffer)
     end
 

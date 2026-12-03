@@ -27,6 +27,8 @@ The snippet sketches application-owned draw lists; see [the executable example](
 
 `Texture#to_gpu(renderer)` delegates to `Renderer#prepare` and returns a retained `NativeTexture`. A descriptor cache hit does not open/decode content. A miss opens its source, decodes and validates metadata, uploads, closes the reader and releases temporary CPU data. Client-memory OpenGL upload calls consume the passed data before returning; no upload pointer escapes.
 
+`Graphics::StreamingTexture` copies upload only what changed: after `StreamingTexture#update(rect, pixels)` the renderer copies each rectangle published since its last upload with `glTexSubImage2D` and `GL_UNPACK_ROW_LENGTH` (the whole frame when it fell behind or the stream is mipmapped). `spec/streaming_rects_spec.cr` covers padded rows and several rectangles between frames.
+
 The descriptor cache weakly references generic resources and strongly retains native wrappers. Native wrappers do not point back to the descriptor. Native-source textures return their wrapper directly without another cache entry. Cache keys are process-local object identities guarded by weak referent identity checks against reuse, not persisted asset IDs. Scalar stream caches remain independent for positions, UVs and indices.
 
 `render` creates a distinct GPU allocation/result version. `renderer.texture(native)` wraps a retained native texture as a generic source; `readback(texture)` explicitly obtains a CPU Image. OpenGL output's vertical orientation is handled during sampling/readback. Same-renderer native sources can be reused; other renderer/device identities fail with `Graphics::IncompatibleDevice` until an import/transfer path is implemented.

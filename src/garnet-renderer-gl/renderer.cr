@@ -94,7 +94,7 @@ module Garnet::OpenGL
       def initialize(@target : ::GL::Buffer::Target, @capacity : Int32)
         @buffer = ::GL::Buffer.new
         @buffer.bind(@target) do |_, bound|
-          LibGL.buffer_data(bound, LibC::SSizeT.new(@capacity), Pointer(Void).null, LibGL::DYNAMIC_DRAW)
+          LibGL.buffer_data(bound, LibGL::IntPtr.new(@capacity), Pointer(Void).null, LibGL::DYNAMIC_DRAW)
         end
         @free = [{0, @capacity}]
       end
@@ -812,7 +812,7 @@ module Garnet::OpenGL
       buffer = @draw_uniforms ||= ::GL::Buffer.new
       uniform = ::GL::Buffer::Target::Uniform
       uniform.bind_buffer(buffer)
-      uniform.buffer_data(LibC::SSizeT.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
+      uniform.buffer_data(LibGL::IntPtr.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
       uniform.bind_buffer_base(DRAW_BINDING_2D, buffer)
     end
 
@@ -864,7 +864,7 @@ module Garnet::OpenGL
           end
           begin
             slab.buffer.bind(target) do |_, bound|
-              ptr = LibGL.map_buffer_range(bound, LibC::SSizeT.new(offset), LibC::SSizeT.new(byte_len),
+              ptr = LibGL.map_buffer_range(bound, LibGL::IntPtr.new(offset), LibGL::IntPtr.new(byte_len),
                 LibGL::MAP_WRITE_BIT | LibGL::MAP_UNSYNCHRONIZED_BIT)
               if ptr.null?
                 scratch = upload_scratch_slice(byte_len)
@@ -872,7 +872,7 @@ module Garnet::OpenGL
                   io.read_fully(scratch)
                   raise IO::Error.new("Excess scalar stream content") unless io.read_byte.nil?
                 end
-                LibGL.buffer_sub_data(bound, LibC::SSizeT.new(offset), LibC::SSizeT.new(byte_len), scratch.to_unsafe.as(Void*))
+                LibGL.buffer_sub_data(bound, LibGL::IntPtr.new(offset), LibGL::IntPtr.new(byte_len), scratch.to_unsafe.as(Void*))
                 ::GL.keep_alive(scratch)
               else
                 begin

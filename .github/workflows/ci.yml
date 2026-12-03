@@ -55,6 +55,8 @@ jobs:
         with:
           crystal: 1.19.1
 
+      - uses: ilammy/msvc-dev-cmd@v1
+
       - name: Install GLFW
         run: |
           curl -fsSL -o glfw.zip "https://github.com/glfw/glfw/releases/download/${GLFW_VERSION}/glfw-${GLFW_VERSION}.bin.WIN64.zip"
@@ -71,10 +73,13 @@ jobs:
           curl -fsSL -o mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/${MESA_VERSION}/mesa3d-${MESA_VERSION}-release-msvc.7z"
           7z x -y -o"$RUNNER_TEMP/mesa" mesa.7z > /dev/null
 
-      # LibSTBImage's postinstall runs `make`; the specs built here don't
-      # link it (only garnet-graphics-stb, a development dependency, does).
+      # Postinstalls build native libraries with MSVC: LibSTBImage's runs
+      # `make` (cl and lib).
+      - name: Install GNU make
+        run: choco install make --no-progress -y
+
       - name: Install shards
-        run: shards install --skip-postinstall
+        run: shards install
 
       # spec/gles needs an EGL/GLES 3 driver; the desktop specs open
       # OpenGL 3.3 core contexts through GLFW and Mesa.

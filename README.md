@@ -35,7 +35,7 @@ The descriptor cache weakly references generic resources and strongly retains na
 
 `close` waits, releases renderer-owned buffers/program state and invalidates retained outputs; it is idempotent. Native textures are typed `GL::Texture` objects held by their wrappers, with finalization handled by the GL shard. Keep the matching `GL::Context` current and close the renderer before destroying the native context. The GLFW host scopes the dispatcher automatically; other hosts should wrap their current-context lifetime in `GL::Context.open`. No GL calls run directly in finalizers.
 
-Asynchronous fences, cross-device transfers, hard residency budgets and dedicated render-thread orchestration remain future work. Default framebuffer sRGB conversion is enabled where supported; HDR/display color management is not implemented. Direct GL symbols have been tested on macOS; Windows needs a function-loading path before claiming support.
+Asynchronous fences, cross-device transfers, hard residency budgets and dedicated render-thread orchestration remain future work. Default framebuffer sRGB conversion is enabled where supported; HDR/display color management is not implemented. On Windows, where `opengl32.dll` exports only OpenGL 1.1, `LibGL` dispatches through the `gl` shard's loader; `Platform::GLFWHost` installs GLFW's resolver with `GL.load`, and other hosts must call `GL.load` with their context current before creating the renderer. The Windows CI job runs the desktop specs on Mesa's llvmpipe `opengl32.dll`.
 
 ## Scene integration
 

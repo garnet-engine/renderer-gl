@@ -64,6 +64,16 @@ its CPU decoding.
 
 A `Frame3D` whose target has `RenderTarget#msaa` above 1 (see the [shared 3D contract](../graphics/README.md#depth-tested-scenes)) renders into multisampled color and `DEPTH_COMPONENT24` renderbuffers, and a `glBlitFramebuffer` resolves the color into the returned texture. Before SSAO and edge lines, a blit resolves depth into the single-sampled depth texture they read. The scene-depth copy for soft materials resolves the same way. The count is lowered to `GL_MAX_SAMPLES`. With 1 sample, frames keep the single-sampled path, with no renderbuffers or blits. OpenGL ES 3 and WebGL2 support the same renderbuffers and blits.
 
+## Debug views and GPU timings
+
+`Frame3D#debug_view` (see the [shared contract](../graphics/README.md#debug-views-and-gpu-timings)) applies to the main scene pass; shadow, depth and mask passes are unchanged. In any view other than `Lit`, every batch draws with the built-in mesh program (custom `Material3D#program` fragments are skipped) and the program writes the view's color.
+
+- **Wireframe** sets `glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)` for the pass and restores `GL_FILL` afterwards. OpenGL ES 3 and WebGL2 have no polygon modes, so these builds render the view solid.
+- **Overdraw** disables `GL_DEPTH_TEST` and depth writes and blends every batch additively (`ONE`, `ONE`), so pixels shaded more often appear brighter. The pass restores depth testing, the depth mask and the default blend function afterwards.
+- **Albedo**, **Normals**, **Depth** and **ShadowCascades** only change the shader's output.
+
+`Renderer#gpu_timings` stays `nil`, so OpenGL reports per-pass GPU timings as unavailable. `GL_TIME_ELAPSED` and timestamp queries are unreliable on macOS's OpenGL driver, and WebGL2 exposes them only behind an optional extension. For GPU pass timings, use the Metal or Vulkan renderer.
+
 ## Verification and examples
 
 From the workspace:

@@ -220,7 +220,7 @@ module Garnet::OpenGL
       environment[87] = 1_f32 if specular.bottom_up?
       edges = frame.edges if frame.output.color?
       ssao = frame.ssao if frame.output.color?
-      needs_scene_depth = frame.output.color? && draws.any?(&.draw.material.reads_scene_depth?)
+      needs_scene_depth = frame.output.color? && frame.debug_view.lit? && draws.any?(&.draw.material.reads_scene_depth?)
       inv_vp = needs_scene_depth ? frame.inverse_view_projection : (frame.view_projection.inverse? || Garnet::Math::Mat4.identity)
       shadow = frame.shadow
       @uniforms_3d.frame(view_projection: frame.view_projection, environment: environment,
@@ -228,10 +228,13 @@ module Garnet::OpenGL
         cascade_shadows: cascades, scene_env: frame.environment.scene_uniforms,
         shadow_view: shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity,
         shadow: StaticArray[shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32, frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32],
-        clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: shadow_texture.bottom_up?)
+        clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: shadow_texture.bottom_up?,
+        debug_view: frame.debug_view)
       stage_uniforms_3d(frame, draws)
       current = nil
       reset_draw_state_3d
+      begin_debug_view_3d(frame.debug_view)
+      custom_programs = frame.output.color? && frame.debug_view.lit?
       first, last = (edges || ssao || needs_scene_depth) ? Graphics::DrawBatch3D.edge_phases(draws) : {draws, [] of Graphics::DrawBatch3D}
       {first, last}.each_with_index do |phase, index|
         if index == 1
@@ -253,7 +256,7 @@ module Garnet::OpenGL
           current = nil
         end
         phase.each do |batch|
-          program = program_3d(frame.output.color? ? batch.draw.material.program : nil)
+          program = program_3d(custom_programs ? batch.draw.material.program : nil)
           unless program.same?(current)
             program.use
             current = program
@@ -263,6 +266,7 @@ module Garnet::OpenGL
         end
       end
     ensure
+      end_debug_view_3d(frame.debug_view)
       @context.active_texture(LibGL::TEXTURE0 + Graphics::Shaders::Mesh3D::BINDINGS["sceneDepthImage"].to_u32)
       LibGL.bind_texture(LibGL::TEXTURE_2D, 0_u32)
       @context.active_texture(LibGL::TEXTURE0)
@@ -275,6 +279,42 @@ module Garnet::OpenGL
       end
       vao.try &.unbind
       ::GL::Program.unuse
+    end
+
+    # Whether `Frame3D#debug_view` currently overrides each batch's blend and
+    # depth state (the Overdraw view).
+    @debug_overdraw_3d = false
+
+    # Sets the raster state *view* needs for the whole scene pass. Wireframe
+    # draws triangle edges where the profile has polygon modes (desktop GL);
+    # GLES and WebGL have none, so it renders solid there. Overdraw adds every
+    # fragment, ignoring depth, so brighter pixels were shaded more often.
+    private def begin_debug_view_3d(view : Graphics::DebugView3D) : Nil
+      if view.wireframe?
+        polygon_mode_3d(LibGL::LINE)
+      elsif view.overdraw?
+        @debug_overdraw_3d = true
+        @context.disable(LibGL::DEPTH_TEST)
+        @context.depth_mask(0_u8)
+        @context.enable(LibGL::BLEND)
+        @context.blend_func_separate(LibGL::ONE, LibGL::ONE, LibGL::ONE, LibGL::ONE)
+      end
+    end
+
+    # Restores the state `#begin_debug_view_3d` changed.
+    private def end_debug_view_3d(view : Graphics::DebugView3D) : Nil
+      if view.wireframe?
+        polygon_mode_3d(LibGL::FILL)
+      elsif @debug_overdraw_3d
+        @debug_overdraw_3d = false
+        @context.enable(LibGL::DEPTH_TEST)
+      end
+    end
+
+    private def polygon_mode_3d(mode : UInt32) : Nil
+      {% unless flag?(:wasm32) %}
+        @context.polygon_mode(LibGL::FRONT_AND_BACK, mode) unless profile.gles?
+      {% end %}
     end
 
     # Binds the shadow atlas and specular environment every mesh program reads.
@@ -358,7 +398,7 @@ module Garnet::OpenGL
       draw = batch.draw
       mesh, material = draw.mesh, draw.material
       blend_state = {material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque, material.depth_write?}
-      unless @state_blend == blend_state
+      unless @debug_overdraw_3d || @state_blend == blend_state
         case material.alpha
         when .additive?
           @context.enable(LibGL::BLEND)

@@ -979,8 +979,10 @@ module Garnet::OpenGL
       cache_texture(resource)
       info = native.info
       revision = native.stream_revision
-      native.stream_revision = source.stream.upload_since(revision) do |pixels|
-        upload_pixels(native, Graphics::PixelUpload.new(info, pixels, 0, 0, info.width, info.height, nil), pixels, 0, 0, info.width, info.height)
+      # Only the rectangles published since this copy (or the whole frame).
+      native.stream_revision = source.stream.upload_since(revision) do |pixels, rect|
+        upload = Graphics::PixelUpload.region(info, pixels, rect)
+        upload_pixels(native, upload, upload.pixels, rect.x, rect.y, rect.width, rect.height)
       end
       # Each new revision regenerates the chain from its level 0.
       generate_mipmaps(native) unless native.stream_revision == revision

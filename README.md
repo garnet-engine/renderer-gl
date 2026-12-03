@@ -60,6 +60,16 @@ instance, samples BC1-BC5 natively and decodes BC7 and ASTC.
 `spec/texture_formats_spec.cr` compares each format's drawn mip levels with
 its CPU decoding.
 
+## Mesh vertex streams
+
+3D meshes bind their streams to vertex attributes 0-8: position, UV set 0,
+normal, joint indices and weights, colour, then `Mesh3D#extra_uvs` (UV sets
+1-3) at 6-8. A stream the mesh lacks leaves its attribute array disabled,
+so meshes without extra UV sets cost nothing extra. Materials pick a set per
+texture with `Material3D#uv_set` and `MaterialMap3D#uv_set`; see the
+[shared contract](../graphics/README.md#depth-tested-scenes).
+`spec/uv_sets_spec.cr` renders every set and an occlusion map on set 1.
+
 ## 3D multisampling
 
 A `Frame3D` whose target has `RenderTarget#msaa` above 1 (see the [shared 3D contract](../graphics/README.md#depth-tested-scenes)) renders into multisampled color and `DEPTH_COMPONENT24` renderbuffers, and a `glBlitFramebuffer` resolves the color into the returned texture. Before SSAO and edge lines, a blit resolves depth into the single-sampled depth texture they read. The scene-depth copy for soft materials resolves the same way. The count is lowered to `GL_MAX_SAMPLES`. With 1 sample, frames keep the single-sampled path, with no renderbuffers or blits. OpenGL ES 3 and WebGL2 support the same renderbuffers and blits.

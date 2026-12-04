@@ -52,6 +52,8 @@ module Garnet::OpenGL
     MASK_UNIT_2D    = Draw2DShaders::BINDINGS["maskImage"].to_u32
     TINT_UNIT_2D    = Draw2DShaders::BINDINGS["vertexTint"].to_u32
     DRAW_BINDING_2D = Draw2DShaders::BINDINGS["draw"].to_u32
+    # Every 2D fragment stage's own parameter block shares this binding.
+    PARAMS_BINDING_2D = Graphics::Draw2DUniforms::PARAMS_BINDING.to_u32
 
     include Graphics::DynamicTextures(DynamicTextureSource)
     include Graphics::DrawingRenderer
@@ -195,6 +197,7 @@ module Garnet::OpenGL
     # `Draw` links at start-up and effects on first use.
     @programs_2d = {} of Graphics::Draw2DFragment => ::GL::Program
     @draw_uniforms : ::GL::Buffer?
+    @params_uniforms : ::GL::Buffer?
     # OpenGL keeps NDC y up and clip depth in [-w, w].
     @uniforms_2d = Graphics::Draw2DUniforms.new
     @vao : ::GL::VertexArray
@@ -668,6 +671,7 @@ module Garnet::OpenGL
       @programs_2d.each_value(&.delete)
       @programs_2d.clear
       @draw_uniforms.try &.delete
+      @params_uniforms.try &.delete
       @context.collect_garbage
       @closed = true
     end
@@ -705,7 +709,7 @@ module Garnet::OpenGL
       last_fragment = Graphics::Draw2DFragment::Draw
       @vao.bind
       # Texture parameters filter 2D draws; drop sampler objects 3D passes bound.
-      Draw2DShaders::BINDINGS.each { |name, unit| @context.bind_sampler(unit.to_u32, ::GL::Sampler.new(0_u32)) unless name == "draw" }
+      Draw2DShaders::BINDINGS.each { |name, unit| @context.bind_sampler(unit.to_u32, ::GL::Sampler.new(0_u32)) unless Draw2DShaders::GL_BLOCKS.has_key?(name) }
       @context.active_texture(LibGL::TEXTURE0)
       # GLES default framebuffers (WebGL's above all) have no
       # GL_FRAMEBUFFER_SRGB, so the screen pass encodes linear color itself.
@@ -808,6 +812,7 @@ module Garnet::OpenGL
         uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), image_bottom_up: native.bottom_up?,
           mask_bottom_up: mask_native.try(&.bottom_up?) || false, vertex_tint: !mesh.vertex_tint.nil?, encode_output: encode_output)
         upload_draw_uniforms(uniforms)
+        upload_params_uniforms(@uniforms_2d.params)
         @context.draw_elements(LibGL::TRIANGLES, mesh.index_count, LibGL::UNSIGNED_INT, last_index_offset)
       end
       @context.disable(LibGL::SCISSOR_TEST) if scissor
@@ -817,7 +822,7 @@ module Garnet::OpenGL
 
     # The linked program that draws 2D *fragment* stages.
     private def program_2d(fragment : Graphics::Draw2DFragment) : ::GL::Program
-      @programs_2d[fragment] ||= screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, fragment.entry, Draw2DShaders::BINDINGS)
+      @programs_2d[fragment] ||= screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, fragment.shader, Draw2DShaders::BINDINGS)
     end
 
     # Re-specifies the Draw2D block's buffer each draw, so the driver can
@@ -828,6 +833,17 @@ module Garnet::OpenGL
       uniform.bind_buffer(buffer)
       uniform.buffer_data(LibGL::IntPtr.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
       uniform.bind_buffer_base(DRAW_BINDING_2D, buffer)
+    end
+
+    # Uploads the 2D stage's parameter block the same way; a stage without
+    # one (an empty block) binds nothing.
+    private def upload_params_uniforms(bytes : Bytes) : Nil
+      return if bytes.empty?
+      buffer = @params_uniforms ||= ::GL::Buffer.new
+      uniform = ::GL::Buffer::Target::Uniform
+      uniform.bind_buffer(buffer)
+      uniform.buffer_data(LibGL::IntPtr.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
+      uniform.bind_buffer_base(PARAMS_BINDING_2D, buffer)
     end
 
     private def bind_attribute(location : UInt32, stream : Graphics::Stream(Float32))

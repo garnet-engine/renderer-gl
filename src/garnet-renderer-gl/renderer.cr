@@ -191,7 +191,9 @@ module Garnet::OpenGL
     @float_slabs = [] of BufferSlab
     @index_slabs = [] of BufferSlab
     @deferred_slab_frees = [] of BufferSlice
-    @program : ::GL::Program
+    # One linked 2D program per fragment stage, each with `DRAW2D_VERTEX`;
+    # `Draw` links at start-up and effects on first use.
+    @programs_2d = {} of Graphics::Draw2DFragment => ::GL::Program
     @draw_uniforms : ::GL::Buffer?
     # OpenGL keeps NDC y up and clip depth in [-w, w].
     @uniforms_2d = Graphics::Draw2DUniforms.new
@@ -245,7 +247,7 @@ module Garnet::OpenGL
       else
         raise Graphics::BackendError.new("Renderer requires OpenGL 3.3 or newer") if major < 3 || (major == 3 && minor < 3)
       end
-      @program = screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, Draw2DShaders::DRAW2D_FRAGMENT, Draw2DShaders::BINDINGS)
+      program_2d(Graphics::Draw2DFragment::Draw)
       @vao = ::GL::VertexArray.new
       @max_anisotropy = detect_anisotropy(major, minor)
       @texture_formats = detect_texture_formats(major, minor)
@@ -663,7 +665,8 @@ module Garnet::OpenGL
       @device.close
       @vao.clear_buffers
       @vao.delete
-      @program.delete
+      @programs_2d.each_value(&.delete)
+      @programs_2d.clear
       @draw_uniforms.try &.delete
       @context.collect_garbage
       @closed = true
@@ -698,7 +701,8 @@ module Garnet::OpenGL
       @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
       @context.clear_color(0_f32, 0_f32, 0_f32, 0_f32)
       @context.clear(LibGL::COLOR_BUFFER_BIT)
-      @program.use
+      program_2d(Graphics::Draw2DFragment::Draw).use
+      last_fragment = Graphics::Draw2DFragment::Draw
       @vao.bind
       # Texture parameters filter 2D draws; drop sampler objects 3D passes bound.
       Draw2DShaders::BINDINGS.each { |name, unit| @context.bind_sampler(unit.to_u32, ::GL::Sampler.new(0_u32)) unless name == "draw" }
@@ -796,6 +800,11 @@ module Garnet::OpenGL
           native.handle.parameter(LibGL::TEXTURE_WRAP_T, LibGL::CLAMP_TO_EDGE.to_i32)
           last_tex_sampler = sampler_key
         end
+        fragment = Graphics::Draw2DFragment.for(material)
+        unless fragment == last_fragment
+          program_2d(fragment).use
+          last_fragment = fragment
+        end
         uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), image_bottom_up: native.bottom_up?,
           mask_bottom_up: mask_native.try(&.bottom_up?) || false, vertex_tint: !mesh.vertex_tint.nil?, encode_output: encode_output)
         upload_draw_uniforms(uniforms)
@@ -804,6 +813,11 @@ module Garnet::OpenGL
       @context.disable(LibGL::SCISSOR_TEST) if scissor
       @vao.unbind
       ::GL::Program.unuse
+    end
+
+    # The linked program that draws 2D *fragment* stages.
+    private def program_2d(fragment : Graphics::Draw2DFragment) : ::GL::Program
+      @programs_2d[fragment] ||= screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, fragment.entry, Draw2DShaders::BINDINGS)
     end
 
     # Re-specifies the Draw2D block's buffer each draw, so the driver can

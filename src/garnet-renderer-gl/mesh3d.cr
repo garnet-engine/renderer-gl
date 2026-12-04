@@ -350,7 +350,8 @@ module Garnet::OpenGL
         bytes = @uniforms_3d.draw(batch, uvs: !mesh.uvs.nil?, uv_sets: mesh.uv_set_count, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
           premultiplied: resolved.info.alpha_mode.premultiplied?, base_bottom_up: resolved.bottom_up?, map_flags: flags,
           outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
-          scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, 1_f32])
+          scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, 1_f32],
+          lightmap_bottom_up: material.lightmap.try { |lightmap| prepare(lightmap.texture).bottom_up? } || false)
         offset = align_uniforms_3d(staged)
         staged.write(bytes)
         parameter_offset = if frame.output.color? && material.program && (values = material.parameters)
@@ -461,6 +462,7 @@ module Garnet::OpenGL
     DRAW_BINDING_3D      = Graphics::Shaders::Mesh3D::BINDINGS["draw"].to_u32
     PARAMETER_BINDING_3D = 9_u32
     PHYSICAL_MAPS_3D     = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
+    LIGHTMAP_UNIT_3D     = Graphics::Shaders::Mesh3D::BINDINGS["lightmapImage"].to_u32
 
     private def bind_physical_maps(material) : Nil
       material.physical_maps.each_with_index do |map, index|
@@ -470,6 +472,13 @@ module Garnet::OpenGL
         native = prepare(map.texture)
         native.handle.bind(::GL::Texture::Target::Texture2D)
         @context.bind_sampler(unit, map_sampler_3d(map.sampler.for_levels(native.levels)))
+      end
+      if lightmap = material.lightmap
+        unit = LIGHTMAP_UNIT_3D
+        @context.active_texture(LibGL::TEXTURE0 + unit)
+        native = prepare(lightmap.texture)
+        native.handle.bind(::GL::Texture::Target::Texture2D)
+        @context.bind_sampler(unit, map_sampler_3d(lightmap.sampler.for_levels(native.levels)))
       end
     ensure
       @context.active_texture(LibGL::TEXTURE0)

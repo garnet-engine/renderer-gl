@@ -51,6 +51,7 @@ module Garnet::OpenGL
 
     MASK_UNIT_2D    = Draw2DShaders::BINDINGS["maskImage"].to_u32
     TINT_UNIT_2D    = Draw2DShaders::BINDINGS["vertexTint"].to_u32
+    AUX_UNIT_2D     = Draw2DShaders::BINDINGS["auxImage"].to_u32
     DRAW_BINDING_2D = Draw2DShaders::BINDINGS["draw"].to_u32
     # Every 2D fragment stage's own parameter block shares this binding.
     PARAMS_BINDING_2D = Graphics::Draw2DUniforms::PARAMS_BINDING.to_u32
@@ -210,6 +211,235 @@ module Garnet::OpenGL
     @owner = Thread.current
     @frame_targets : Graphics::TransientTargets?
     @borrowing_targets = false
+    @supports_compute = false
+    @gpu_timings = Graphics::GPUTimings.new
+    @gpu_timing_active = false
+    @gpu_query_pool = [] of UInt32
+    @gpu_frame_queries = [] of Tuple(String, UInt32)
+    @gpu_pending_frames = Deque(Array(Tuple(String, UInt32))).new
+    @compute_programs = {} of String => UInt32
+    @storage_buffers = {} of UInt64 => Tuple(WeakRef(Graphics::StorageBuffer), ::GL::Buffer)
+    @storage_images = {} of UInt64 => Tuple(WeakRef(Graphics::StorageImage), ::GL::Texture)
+
+    def features : Graphics::RendererFeatures
+      @supports_compute ? Graphics::RendererFeatures.modern : Graphics::RendererFeatures.compatibility
+    end
+
+    def gpu_timings : Graphics::GPUTimings?
+      {% if flag?(:wasm32) %}
+        nil
+      {% else %}
+        profile.gles? ? nil : @gpu_timings
+      {% end %}
+    end
+
+    private def render_scope(&)
+      outermost = !render_storage_active?
+      begin
+        super { yield }
+      ensure
+        finish_timing_frame if outermost && !@closed
+      end
+    end
+
+    private def time_gl_pass(name : String, &)
+      {% if flag?(:wasm32) %}
+        yield
+      {% else %}
+        return yield if profile.gles? || !@gpu_timings.enabled? || @gpu_timing_active
+        query = acquire_timer_query
+        @gpu_timing_active = true
+        LibGL.begin_query(LibGL::TIME_ELAPSED, query)
+        begin
+          yield
+        ensure
+          LibGL.end_query(LibGL::TIME_ELAPSED)
+          @gpu_timing_active = false
+          @gpu_frame_queries << {name, query}
+        end
+      {% end %}
+    end
+
+    private def acquire_timer_query : UInt32
+      return @gpu_query_pool.pop unless @gpu_query_pool.empty?
+      id = 0_u32
+      LibGL.gen_queries(1, pointerof(id))
+      id
+    end
+
+    private def finish_timing_frame : Nil
+      {% unless flag?(:wasm32) %}
+        return if profile.gles?
+        unless @gpu_frame_queries.empty?
+          @gpu_pending_frames << @gpu_frame_queries.dup
+          @gpu_frame_queries.clear
+        end
+        resolve_timer_queries
+      {% end %}
+    end
+
+    private def resolve_timer_queries : Nil
+      {% unless flag?(:wasm32) %}
+        while frame = @gpu_pending_frames.first?
+          last_query = frame.last[1]
+          available = 0
+          LibGL.get_query_object_iv(last_query, LibGL::QUERY_RESULT_AVAILABLE, pointerof(available))
+          break if available == 0
+          @gpu_pending_frames.shift
+          passes = Array(Graphics::GPUPassTiming).new(frame.size)
+          frame.each do |(name, query)|
+            nanos = 0_u64
+            LibGL.get_query_object_ui64v(query, LibGL::QUERY_RESULT, pointerof(nanos))
+            passes << Graphics::GPUPassTiming.new(name, nanos / 1_000_000.0)
+            @gpu_query_pool << query
+          end
+          @gpu_timings.publish(passes) if @gpu_timings.enabled?
+        end
+      {% end %}
+    end
+
+    private def delete_timer_queries : Nil
+      {% unless flag?(:wasm32) %}
+        all = @gpu_query_pool.dup
+        @gpu_query_pool.clear
+        @gpu_frame_queries.each { |(_, q)| all << q }
+        @gpu_frame_queries.clear
+        @gpu_pending_frames.each { |frame| frame.each { |(_, q)| all << q } }
+        @gpu_pending_frames.clear
+        LibGL.delete_queries(all.size, all.to_unsafe) unless all.empty?
+      {% end %}
+    end
+
+    def dispatch_compute(pass : Graphics::ComputePass) : Nil
+      check
+      {% if flag?(:wasm32) %}
+        raise NotImplementedError.new("Compute shaders are not supported on WebGL2")
+      {% else %}
+        raise NotImplementedError.new("Compute shaders require OpenGL 4.3+") unless @supports_compute
+        program = compute_program(pass.shader)
+        LibGL.use_program(program)
+        temp_ubos = [] of ::GL::Buffer
+        begin
+          pass.bindings.each do |entry|
+            bind_compute_resource(entry.binding.to_u32, entry.resource, temp_ubos)
+          end
+          @context.dispatch_compute(pass.groups_x.to_u32, pass.groups_y.to_u32, pass.groups_z.to_u32)
+          @context.memory_barrier(LibGL::SHADER_STORAGE_BARRIER_BIT)
+          check_error
+        ensure
+          LibGL.use_program(0_u32)
+          temp_ubos.each(&.delete)
+        end
+      {% end %}
+    end
+
+    def readback_storage(buffer : Graphics::StorageBuffer) : Bytes
+      check
+      {% if flag?(:wasm32) %}
+        buffer.bytes.dup
+      {% else %}
+        key = Graphics.cache_key(buffer)
+        if entry = @storage_buffers[key]?
+          if entry[0].value.try(&.same?(buffer))
+            result = Bytes.new(buffer.byte_size)
+            if buffer.byte_size > 0
+              LibGL.bind_buffer(LibGL::SHADER_STORAGE_BUFFER, entry[1].to_unsafe)
+              LibGL.get_buffer_sub_data(LibGL::SHADER_STORAGE_BUFFER, LibGL::IntPtr.new(0),
+                LibGL::IntPtr.new(buffer.byte_size), result.to_unsafe.as(Void*))
+              LibGL.bind_buffer(LibGL::SHADER_STORAGE_BUFFER, 0_u32)
+              check_error
+            end
+            return result
+          end
+        end
+        buffer.bytes.dup
+      {% end %}
+    end
+
+    {% unless flag?(:wasm32) %}
+      private def compute_program(shader : Graphics::ComputeShader) : UInt32
+        source = shader.glsl
+        key = "#{shader.name}:#{source.hash}"
+        @compute_programs[key] ||= begin
+          id = LibGL.create_shader(LibGL::COMPUTE_SHADER)
+          ptr = source.to_unsafe
+          len = source.bytesize
+          LibGL.shader_source(id, 1, pointerof(ptr), pointerof(len))
+          LibGL.compile_shader(id)
+          status = 0
+          LibGL.get_shader_iv(id, LibGL::COMPILE_STATUS, pointerof(status))
+          if status == 0
+            LibGL.delete_shader(id)
+            raise Graphics::BackendError.new("OpenGL compute shader compilation failed for #{shader.name}")
+          end
+          prog_id = LibGL.create_program
+          LibGL.attach_shader(prog_id, id)
+          LibGL.link_program(prog_id)
+          LibGL.delete_shader(id)
+          link_status = 0
+          LibGL.get_program_iv(prog_id, LibGL::LINK_STATUS, pointerof(link_status))
+          if link_status == 0
+            LibGL.delete_program(prog_id)
+            raise Graphics::BackendError.new("OpenGL compute program link failed for #{shader.name}")
+          end
+          prog_id
+        end
+      end
+
+      private def bind_compute_resource(slot : UInt32, resource : Graphics::ComputeBinding::Resource,
+                                        temp_ubos : Array(::GL::Buffer)) : Nil
+        case resource
+        when Bytes
+          ubo = ::GL::Buffer.new
+          uniform = ::GL::Buffer::Target::Uniform
+          uniform.bind_buffer(ubo)
+          uniform.buffer_data(LibGL::IntPtr.new(resource.size), resource.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
+          uniform.bind_buffer_base(slot, ubo)
+          temp_ubos << ubo
+        when Graphics::StorageBuffer
+          buf = prepare_storage_buffer(resource)
+          LibGL.bind_buffer_base(LibGL::SHADER_STORAGE_BUFFER, slot, buf.to_unsafe)
+        when Graphics::StorageImage
+          tex = prepare_storage_image(resource)
+          @context.bind_image_texture(slot, tex, 0, 0_u8, 0, LibGL::READ_WRITE, color_renderbuffer_format(resource.format))
+        when Graphics::Texture
+          native = prepare(resource)
+          @context.active_texture(LibGL::TEXTURE0 + slot)
+          native.handle.bind(::GL::Texture::Target::Texture2D)
+          @context.active_texture(LibGL::TEXTURE0)
+        end
+      end
+
+      private def prepare_storage_buffer(buffer : Graphics::StorageBuffer) : ::GL::Buffer
+        key = Graphics.cache_key(buffer)
+        if entry = @storage_buffers[key]?
+          return entry[1] if entry[0].value.try(&.same?(buffer))
+          entry[1].delete
+          @storage_buffers.delete(key)
+        end
+        buf = ::GL::Buffer.new
+        LibGL.bind_buffer(LibGL::SHADER_STORAGE_BUFFER, buf.to_unsafe)
+        alloc = {buffer.byte_size, 4}.max
+        ptr = buffer.bytes.empty? ? Pointer(Void).null : buffer.bytes.to_unsafe.as(Void*)
+        LibGL.buffer_data(LibGL::SHADER_STORAGE_BUFFER, LibGL::IntPtr.new(alloc), ptr, LibGL::DYNAMIC_COPY)
+        LibGL.bind_buffer(LibGL::SHADER_STORAGE_BUFFER, 0_u32)
+        @storage_buffers[key] = {WeakRef.new(buffer), buf}
+        buf
+      end
+
+      private def prepare_storage_image(image : Graphics::StorageImage) : ::GL::Texture
+        key = Graphics.cache_key(image)
+        if entry = @storage_images[key]?
+          return entry[1] if entry[0].value.try(&.same?(image))
+          entry[1].delete
+          @storage_images.delete(key)
+        end
+        tex = ::GL::Texture.new
+        allocate_color_texture(tex, image.width, image.height, image.format)
+        @storage_images[key] = {WeakRef.new(image), tex}
+        tex
+      end
+    {% end %}
 
     # Color outputs produced in the block may be overwritten by subsequent
     # frames. Present, composite or read them before returning from the block.
@@ -249,6 +479,7 @@ module Garnet::OpenGL
         raise Graphics::BackendError.new("Renderer requires GLES 3.0 or newer") if major < 3
       else
         raise Graphics::BackendError.new("Renderer requires OpenGL 3.3 or newer") if major < 3 || (major == 3 && minor < 3)
+        @supports_compute = major > 4 || (major == 4 && minor >= 3)
       end
       program_2d(Graphics::Draw2DFragment::Draw)
       @vao = ::GL::VertexArray.new
@@ -391,6 +622,40 @@ module Garnet::OpenGL
       render_scope { frame_output(target) { |destination| render_into(draws, target, destination) } }
     end
 
+    private def allocate_color_texture(texture : ::GL::Texture, width : Int32, height : Int32, format : Graphics::ColorFormat) : Nil
+      if format.rgba8?
+        texture.rgba8(width, height)
+        return
+      end
+      internal, pixel_fmt, pixel_type = case format
+                                        in .rgba16_f?      then {LibGL::RGBA16F, LibGL::RGBA, LibGL::HALF_FLOAT}
+                                        in .r8?            then {LibGL::R8, LibGL::RED, LibGL::UNSIGNED_BYTE}
+                                        in .rg8?           then {LibGL::RG8, LibGL::RG, LibGL::UNSIGNED_BYTE}
+                                        in .rg16_f?        then {LibGL::RG16F, LibGL::RG, LibGL::HALF_FLOAT}
+                                        in .r11_g11_b10_f? then {LibGL::R11F_G11F_B10F, LibGL::RGB, LibGL::UNSIGNED_INT_10F_11F_11F_REV}
+                                        in .rgba8?         then {LibGL::RGBA8, LibGL::RGBA, LibGL::UNSIGNED_BYTE}
+                                        end
+      texture.bind(::GL::Texture::Target::Texture2D) do
+        LibGL.tex_image_2d(LibGL::TEXTURE_2D, 0, internal.to_i32, width, height, 0,
+          pixel_fmt, pixel_type, Pointer(Void).null)
+        texture.parameter(LibGL::TEXTURE_MIN_FILTER, LibGL::NEAREST.to_i32)
+        texture.parameter(LibGL::TEXTURE_MAG_FILTER, LibGL::NEAREST.to_i32)
+        texture.parameter(LibGL::TEXTURE_WRAP_S, LibGL::CLAMP_TO_EDGE.to_i32)
+        texture.parameter(LibGL::TEXTURE_WRAP_T, LibGL::CLAMP_TO_EDGE.to_i32)
+      end
+    end
+
+    private def color_renderbuffer_format(format : Graphics::ColorFormat) : UInt32
+      case format
+      in .rgba8?         then LibGL::RGBA8
+      in .rgba16_f?      then LibGL::RGBA16F
+      in .r8?            then LibGL::R8
+      in .rg8?           then LibGL::RG8
+      in .rg16_f?        then LibGL::RG16F
+      in .r11_g11_b10_f? then LibGL::R11F_G11F_B10F
+      end
+    end
+
     private def render_into(draws : Enumerable(Graphics::Draw), target : Graphics::RenderTarget, destination : Graphics::Texture?) : Graphics::Texture
       check
       raise ArgumentError.new("Render target exceeds device texture limit") if target.width > @max_texture_size || target.height > @max_texture_size
@@ -398,20 +663,11 @@ module Garnet::OpenGL
       texture = nil.as(::GL::Texture?)
       begin
         texture = destination ? prepare(destination).handle : ::GL::Texture.new
-        unless destination
-          if target.format.hdr?
-            texture.bind(::GL::Texture::Target::Texture2D) do
-              LibGL.tex_image_2d(LibGL::TEXTURE_2D, 0, LibGL::RGBA16F.to_i32, target.width, target.height, 0,
-                LibGL::RGBA, LibGL::HALF_FLOAT, Pointer(Void).null)
-            end
-          else
-            texture.rgba8(target.width, target.height)
-          end
-        end
+        allocate_color_texture(texture, target.width, target.height, target.format) unless destination
         framebuffer = ::GL::Framebuffer.new
         framebuffer.attach(texture)
         raise Graphics::BackendError.new("Incomplete graphics framebuffer") if CHECK_ERRORS && !framebuffer.complete?
-        paint(draws, target.width, target.height)
+        time_gl_pass(@__pass_hint || "2d") { paint(draws, target.width, target.height) }
         check_error
         return destination if destination
         info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
@@ -627,6 +883,16 @@ module Garnet::OpenGL
       @context.collect_garbage
       collect_streams(@floats, 1_u8)
       collect_streams(@indices, 2_u8)
+      @storage_buffers.reject! do |_, entry|
+        dead = entry[0].value.nil?
+        entry[1].delete if dead
+        dead
+      end
+      @storage_images.reject! do |_, entry|
+        dead = entry[0].value.nil?
+        entry[1].delete if dead
+        dead
+      end
       trim_buffer_slabs(@float_slabs)
       trim_buffer_slabs(@index_slabs)
       trim_resident_storage
@@ -639,6 +905,10 @@ module Garnet::OpenGL
       clear_transient_targets
       @frame_targets.try(&.clear)
       @textures.clear
+      @storage_buffers.each_value(&.[1].delete)
+      @storage_buffers.clear
+      @storage_images.each_value(&.[1].delete)
+      @storage_images.clear
       @context.collect_garbage
       delete_streams(@floats)
       delete_streams(@indices)
@@ -670,6 +940,11 @@ module Garnet::OpenGL
       @vao.delete
       @programs_2d.each_value(&.delete)
       @programs_2d.clear
+      {% unless flag?(:wasm32) %}
+        @compute_programs.each_value { |prog_id| LibGL.delete_program(prog_id) }
+      {% end %}
+      @compute_programs.clear
+      delete_timer_queries
       @draw_uniforms.try &.delete
       @params_uniforms.try &.delete
       @context.collect_garbage
@@ -722,6 +997,7 @@ module Garnet::OpenGL
       last_tex_sampler : Tuple(UInt64, Graphics::Filter, Graphics::MipFilter, Int32)? = nil
       last_mask_key : Tuple(UInt64, Bool)? = nil
       last_tint_key : UInt64? = nil
+      last_aux_key : Tuple(UInt64, Bool)? = nil
       draws.each do |draw|
         if (clip = draw.drawing_scissor) != scissor
           if clip
@@ -761,6 +1037,7 @@ module Garnet::OpenGL
         native = prepare(material.region.texture)
         mask_native = material.secondary_texture.try { |secondary| prepare(secondary) }
         tint_native = mesh.vertex_tint.try { |tint| prepare(tint.texture) }
+        aux_native = material.aux_texture.try { |aux| prepare(aux) }
         # Units the draw leaves unused hold its image, so every sampler the
         # program declares has a complete texture.
         mask_handle = (mask_native || native).handle
@@ -784,6 +1061,18 @@ module Garnet::OpenGL
           tint_handle.parameter(LibGL::TEXTURE_MIN_FILTER, LibGL::NEAREST.to_i32) if tint_native
           @context.active_texture(LibGL::TEXTURE0)
           last_tint_key = tint_key
+        end
+        aux_handle = (aux_native || native).handle
+        aux_key = {Graphics.cache_key(aux_handle), !aux_native.nil?}
+        if aux_key != last_aux_key
+          @context.active_texture(LibGL::TEXTURE0 + AUX_UNIT_2D)
+          aux_handle.bind(::GL::Texture::Target::Texture2D)
+          if aux_native
+            aux_handle.parameter(LibGL::TEXTURE_MIN_FILTER, LibGL::NEAREST.to_i32)
+            aux_handle.parameter(LibGL::TEXTURE_MAG_FILTER, LibGL::NEAREST.to_i32)
+          end
+          @context.active_texture(LibGL::TEXTURE0)
+          last_aux_key = aux_key
         end
         tex_id = Graphics.cache_key(native.handle)
         if tex_id != last_tex_id
@@ -810,7 +1099,8 @@ module Garnet::OpenGL
           last_fragment = fragment
         end
         uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), image_bottom_up: native.bottom_up?,
-          mask_bottom_up: mask_native.try(&.bottom_up?) || false, vertex_tint: !mesh.vertex_tint.nil?, encode_output: encode_output)
+          mask_bottom_up: mask_native.try(&.bottom_up?) || false, vertex_tint: !mesh.vertex_tint.nil?,
+          encode_output: encode_output, aux_bottom_up: aux_native.try(&.bottom_up?) || false)
         upload_draw_uniforms(uniforms)
         upload_params_uniforms(@uniforms_2d.params)
         @context.draw_elements(LibGL::TRIANGLES, mesh.index_count, LibGL::UNSIGNED_INT, last_index_offset)

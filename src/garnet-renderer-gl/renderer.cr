@@ -196,7 +196,7 @@ module Garnet::OpenGL
     @deferred_slab_frees = [] of BufferSlice
     # One linked 2D program per fragment stage, each with `DRAW2D_VERTEX`;
     # `Draw` links at start-up and effects on first use.
-    @programs_2d = {} of Graphics::Draw2DFragment => ::GL::Program
+    @programs_2d = {} of Graphics::Draw2DStage => ::GL::Program
     @draw_uniforms : ::GL::Buffer?
     @params_uniforms : ::GL::Buffer?
     # OpenGL keeps NDC y up and clip depth in [-w, w].
@@ -981,7 +981,7 @@ module Garnet::OpenGL
       @context.clear_color(0_f32, 0_f32, 0_f32, 0_f32)
       @context.clear(LibGL::COLOR_BUFFER_BIT)
       program_2d(Graphics::Draw2DFragment::Draw).use
-      last_fragment = Graphics::Draw2DFragment::Draw
+      last_fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw
       @vao.bind
       # Texture parameters filter 2D draws; drop sampler objects 3D passes bound.
       Draw2DShaders::BINDINGS.each { |name, unit| @context.bind_sampler(unit.to_u32, ::GL::Sampler.new(0_u32)) unless Draw2DShaders::GL_BLOCKS.has_key?(name) }
@@ -1093,7 +1093,7 @@ module Garnet::OpenGL
           native.handle.parameter(LibGL::TEXTURE_WRAP_T, LibGL::CLAMP_TO_EDGE.to_i32)
           last_tex_sampler = sampler_key
         end
-        fragment = Graphics::Draw2DFragment.for(material)
+        fragment = Graphics::Draw2DFragment.stage_for(material)
         unless fragment == last_fragment
           program_2d(fragment).use
           last_fragment = fragment
@@ -1111,8 +1111,9 @@ module Garnet::OpenGL
     end
 
     # The linked program that draws 2D *fragment* stages.
-    private def program_2d(fragment : Graphics::Draw2DFragment) : ::GL::Program
-      @programs_2d[fragment] ||= screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, fragment.shader, Draw2DShaders::BINDINGS)
+    private def program_2d(fragment : Graphics::Draw2DStage) : ::GL::Program
+      entry = fragment.is_a?(Graphics::Fragment2D) ? fragment : fragment.shader
+      @programs_2d[fragment] ||= screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, entry, Draw2DShaders::BINDINGS)
     end
 
     # Re-specifies the Draw2D block's buffer each draw, so the driver can

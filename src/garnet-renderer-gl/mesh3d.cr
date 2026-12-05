@@ -2,7 +2,7 @@ module Garnet::OpenGL
   class Renderer
     @program_3d : ::GL::Program?
     @map_samplers_3d = {} of Graphics::Sampler3D => ::GL::Sampler
-    @material_programs_3d = {} of Graphics::Fragment3D => ::GL::Program
+    @material_programs_3d = {} of Tuple(Graphics::Vertex3D?, Graphics::Fragment3D?) => ::GL::Program
     @vao_3d : ::GL::VertexArray?
     @depth_3d = {} of Tuple(Int32, Int32) => ::GL::Texture
     @scene_depth_3d = {} of Tuple(Int32, Int32) => ::GL::Texture
@@ -38,6 +38,8 @@ module Garnet::OpenGL
         shadow_image, bound, cascades = shadow_inputs_3d(frame)
         shadow = prepare(shadow_image)
         specular = prepare(frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+        probe_texture = prepare(frame.probe_volume.try(&.atlas_texture) || Graphics::Drawing.white)
+        cluster_texture = prepare(frame.environment.extra_lights_texture || Graphics::Drawing.white)
         draws = Graphics::DrawBatch3D.collect(resolve_draws_3d(frame), @batch_pool)
         target = frame.target
         maximum = {@max_texture_size, @max_renderbuffer_size}.min
@@ -46,14 +48,7 @@ module Garnet::OpenGL
         framebuffer = ::GL::Framebuffer.new
         samples = msaa_samples_3d(frame)
         begin
-          if !destination && target.format.hdr?
-            output.bind(::GL::Texture::Target::Texture2D) do
-              LibGL.tex_image_2d(LibGL::TEXTURE_2D, 0, LibGL::RGBA16F.to_i32, target.width, target.height, 0,
-                LibGL::RGBA, LibGL::HALF_FLOAT, Pointer(Void).null)
-            end
-          elsif !destination
-            output.rgba8(target.width, target.height)
-          end
+          allocate_color_texture(output, target.width, target.height, target.format) unless destination
           if samples > 1
             attach_msaa_3d(framebuffer, target, samples)
           else
@@ -62,8 +57,11 @@ module Garnet::OpenGL
             framebuffer_target.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth_3d(target), 0)
           end
           raise Graphics::BackendError.new("Incomplete 3D graphics framebuffer") if CHECK_ERRORS && !framebuffer.complete?
-          paint_3d(frame, draws, shadow, specular, bound, cascades, depth_3d(target), framebuffer, samples > 1)
-          resolve_color_3d(target, framebuffer, output) if samples > 1
+          pass_name = @__pass_hint || (frame.output.mask? ? "outline" : (frame.clip_plane ? "reflection" : "scene"))
+          time_gl_pass(pass_name) do
+            paint_3d(frame, draws, shadow, specular, probe_texture, cluster_texture, bound, cascades, depth_3d(target), framebuffer, samples > 1)
+            resolve_color_3d(target, framebuffer, output) if samples > 1
+          end
           check_error
           return destination if destination
           info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
@@ -105,7 +103,7 @@ module Garnet::OpenGL
       ids = StaticArray(UInt32, 2).new(0_u32)
       LibGL.gen_renderbuffers(2, ids.to_unsafe)
       begin
-        color_format = target.format.hdr? ? LibGL::RGBA16F : LibGL::RGBA8
+        color_format = color_renderbuffer_format(target.format)
         {color_format, LibGL::DEPTH_COMPONENT24}.each_with_index do |format, index|
           LibGL.bind_renderbuffer(LibGL::RENDERBUFFER, ids[index])
           LibGL.renderbuffer_storage_multisample(LibGL::RENDERBUFFER, samples, format, target.width, target.height)
@@ -194,7 +192,7 @@ module Garnet::OpenGL
     # Paints *frame* into *scene_fbo*. With *multisampled*, the framebuffer
     # holds multisampled renderbuffers and *depth* receives a resolve of the
     # opaque depth for the passes that read it.
-    private def paint_3d(frame, draws, shadow_texture, specular, bound, cascades, depth, scene_fbo, multisampled = false)
+    private def paint_3d(frame, draws, shadow_texture, specular, probe_texture, cluster_texture, bound, cascades, depth, scene_fbo, multisampled = false)
       vao = @vao_3d ||= ::GL::VertexArray.new
       @context.disable(0x8DB9_u32) unless profile.gles?
       @context.enable(LibGL::MULTISAMPLE) if multisampled && !profile.gles?
@@ -215,7 +213,7 @@ module Garnet::OpenGL
       @context.clear(LibGL::COLOR_BUFFER_BIT | LibGL::DEPTH_BUFFER_BIT)
       @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
       vao.bind
-      bind_frame_textures_3d(shadow_texture, specular)
+      bind_frame_textures_3d(shadow_texture, specular, probe_texture, cluster_texture)
       environment = frame.environment.uniforms(frame.eye)
       environment[87] = 1_f32 if specular.bottom_up?
       edges = frame.edges if frame.output.color?
@@ -229,7 +227,9 @@ module Garnet::OpenGL
         shadow_view: shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity,
         shadow: StaticArray[shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32, frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32],
         clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: shadow_texture.bottom_up?,
-        debug_view: frame.debug_view)
+        debug_view: frame.debug_view, previous_view_projection: frame.previous_view_projection,
+        probe_volume: frame.probe_volume, probe_bottom_up: probe_texture.bottom_up?,
+        extra_light_count: frame.environment.extra_light_count, extra_lights_bottom_up: cluster_texture.bottom_up?)
       stage_uniforms_3d(frame, draws)
       current = nil
       reset_draw_state_3d
@@ -251,12 +251,13 @@ module Garnet::OpenGL
             @context.active_texture(LibGL::TEXTURE0)
           end
           # The passes above reuse texture units the mesh programs read.
-          bind_frame_textures_3d(shadow_texture, specular)
+          bind_frame_textures_3d(shadow_texture, specular, probe_texture, cluster_texture)
           vao.bind
           current = nil
         end
         phase.each do |batch|
-          program = program_3d(custom_programs ? batch.draw.material.program : nil)
+          program = program_3d(custom_programs ? batch.draw.material.program : nil,
+            vertex: custom_programs ? batch.draw.material.vertex : nil)
           unless program.same?(current)
             program.use
             current = program
@@ -317,17 +318,27 @@ module Garnet::OpenGL
       {% end %}
     end
 
-    # Binds the shadow atlas and specular environment every mesh program reads.
-    private def bind_frame_textures_3d(shadow_texture, specular) : Nil
+    # Binds the shadow atlas, specular environment, SH9 probe volume, and
+    # Forward+ extra-light table every mesh program reads.
+    private def bind_frame_textures_3d(shadow_texture, specular, probe_texture, cluster_texture) : Nil
       bindings = Graphics::Shaders::Mesh3D::BINDINGS
+      nearest = map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest))
       shadow_unit = bindings["shadowImage"].to_u32
       @context.active_texture(LibGL::TEXTURE0 + shadow_unit)
       shadow_texture.handle.bind(::GL::Texture::Target::Texture2D)
-      @context.bind_sampler(shadow_unit, map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest)))
+      @context.bind_sampler(shadow_unit, nearest)
       specular_unit = bindings["specularImage"].to_u32
       @context.active_texture(LibGL::TEXTURE0 + specular_unit)
       specular.handle.bind(::GL::Texture::Target::Texture2D)
       @context.bind_sampler(specular_unit, map_sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)))
+      probe_unit = bindings["probeVolumeImage"].to_u32
+      @context.active_texture(LibGL::TEXTURE0 + probe_unit)
+      probe_texture.handle.bind(::GL::Texture::Target::Texture2D)
+      @context.bind_sampler(probe_unit, nearest)
+      cluster_unit = bindings["clusterDataImage"].to_u32
+      @context.active_texture(LibGL::TEXTURE0 + cluster_unit)
+      cluster_texture.handle.bind(::GL::Texture::Target::Texture2D)
+      @context.bind_sampler(cluster_unit, nearest)
       @context.active_texture(LibGL::TEXTURE0)
     end
 
@@ -351,10 +362,11 @@ module Garnet::OpenGL
           premultiplied: resolved.info.alpha_mode.premultiplied?, base_bottom_up: resolved.bottom_up?, map_flags: flags,
           outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
           scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, 1_f32],
-          lightmap_bottom_up: material.lightmap.try { |lightmap| prepare(lightmap.texture).bottom_up? } || false)
+          lightmap_bottom_up: material.lightmap.try { |lightmap| prepare(lightmap.texture).bottom_up? } || false,
+          tangents: !mesh.tangents.nil?)
         offset = align_uniforms_3d(staged)
         staged.write(bytes)
-        parameter_offset = if frame.output.color? && material.program && (values = material.parameters)
+        parameter_offset = if frame.output.color? && (material.program || material.vertex) && (values = material.parameters)
                              at = align_uniforms_3d(staged)
                              values.with_bytes { |parameters| staged.write(parameters) }
                              at
@@ -381,7 +393,7 @@ module Garnet::OpenGL
 
     # State last sent while painting one frame. Draw calls only resend what
     # changed: geometry bindings, material textures, blend and cull state.
-    @state_mesh : Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)? = nil
+    @state_mesh : Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)? = nil
     @state_index_offset = 0
     @state_material : Graphics::Material3D? = nil
     @state_blend : Tuple(Graphics::Alpha3D, Bool)? = nil
@@ -404,6 +416,9 @@ module Garnet::OpenGL
         when .additive?
           @context.enable(LibGL::BLEND)
           @context.blend_func_separate(LibGL::ONE, LibGL::ONE, LibGL::ZERO, LibGL::ONE)
+        when .multiply?
+          @context.enable(LibGL::BLEND)
+          @context.blend_func_separate(LibGL::DST_COLOR, LibGL::ZERO, LibGL::ZERO, LibGL::ONE)
         when .blend?
           @context.enable(LibGL::BLEND)
           @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
@@ -422,7 +437,8 @@ module Garnet::OpenGL
       key = {Graphics.cache_key(mesh.positions), mesh.uvs.try { |v| Graphics.cache_key(v) } || 0_u64,
              mesh.normals.try { |v| Graphics.cache_key(v) } || 0_u64, mesh.colors.try { |v| Graphics.cache_key(v) } || 0_u64,
              Graphics.cache_key(mesh.indices), skin.try { |v| Graphics.cache_key(v.binding) } || 0_u64,
-             uv_set_key_3d(mesh, 1), uv_set_key_3d(mesh, 2), uv_set_key_3d(mesh, 3)}
+             uv_set_key_3d(mesh, 1), uv_set_key_3d(mesh, 2), uv_set_key_3d(mesh, 3),
+             mesh.tangents.try { |v| Graphics.cache_key(v) } || 0_u64}
       unless @state_mesh == key
         pos_slice = upload(mesh.positions, @floats)
         vao.attribute_buffer(0_u32, pos_slice.buffer, 3, LibGL::FLOAT, offset: pos_slice.offset)
@@ -431,9 +447,9 @@ module Garnet::OpenGL
         bind_attribute_3d(vao, 3_u32, skin.try(&.binding.joints), 4)
         bind_attribute_3d(vao, 4_u32, skin.try(&.binding.weights), 4)
         bind_attribute_3d(vao, 5_u32, mesh.colors, 4)
-        # UV sets 1-3 sit at locations 6-8; meshes without them leave the
-        # arrays disabled, so they cost nothing.
+        # UV sets 1-3 sit at locations 6-8; tangent sits at location 9.
         3.times { |index| bind_attribute_3d(vao, 6_u32 + index, mesh.uv_set(index + 1), 2) }
+        bind_attribute_3d(vao, 9_u32, mesh.tangents, 4)
         idx_slice = upload(mesh.indices, @indices)
         vao.index_buffer = idx_slice.buffer
         @state_index_offset = idx_slice.offset
@@ -443,8 +459,8 @@ module Garnet::OpenGL
       uniform = ::GL::Buffer::Target::Uniform
       buffer = @uniform_buffer_3d || raise Graphics::BackendError.new("3D uniforms were not staged")
       uniform.bind_buffer_range(DRAW_BINDING_3D, buffer, LibGL::IntPtr.new(offset), LibGL::IntPtr.new(Graphics::Shaders::Mesh3D::Draw3D::SIZE))
-      if (start = parameter_offset) && (fragment = material.program)
-        uniform.bind_buffer_range(PARAMETER_BINDING_3D, buffer, LibGL::IntPtr.new(start), LibGL::IntPtr.new(fragment.parameter_size))
+      if (start = parameter_offset) && (param_size = material.program.try(&.parameter_size) || material.vertex.try(&.parameter_size))
+        uniform.bind_buffer_range(PARAMETER_BINDING_3D, buffer, LibGL::IntPtr.new(start), LibGL::IntPtr.new(param_size)) if param_size > 0
       end
       unless @state_material == material
         resolved = prepare(material.texture || Graphics::Drawing.white)
@@ -523,21 +539,30 @@ module Garnet::OpenGL
       end
     end
 
-    private def program_3d(custom : Graphics::Fragment3D?) : ::GL::Program
-      if custom
-        @material_programs_3d[custom] ||= make_program_3d(profile.gles? ? custom.essl : custom.glsl)
+    private def program_3d(custom : Graphics::Fragment3D?, *, vertex : Graphics::Vertex3D? = nil) : ::GL::Program
+      if custom || vertex
+        @material_programs_3d[{vertex, custom}] ||= begin
+          frag_source = if custom
+                          profile.gles? ? custom.essl : custom.glsl
+                        else
+                          entry = Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT
+                          profile.gles? ? entry.essl : entry.glsl
+                        end
+          vert_source = vertex.try { |vert| profile.gles? ? vert.essl : vert.glsl }
+          make_program_3d(frag_source, vert_source)
+        end
       else
         entry = Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT
         @program_3d ||= make_program_3d(profile.gles? ? entry.essl : entry.glsl)
       end
     end
 
-    # Links the shared vertex stage with *fragment* and binds the names
+    # Links the shared (or custom) vertex stage with *fragment* and binds the names
     # `garnet shaders build` gives GLSL bindings to the same-numbered uniform
     # block bindings and texture units.
-    private def make_program_3d(fragment_source : String) : ::GL::Program
+    private def make_program_3d(fragment_source : String, vertex_source : String? = nil) : ::GL::Program
       entry = Graphics::Shaders::Mesh3D::MESH3D_VERTEX
-      vertex = ::GL::VertexShader.new(profile.gles? ? entry.essl : entry.glsl)
+      vertex = ::GL::VertexShader.new(vertex_source || (profile.gles? ? entry.essl : entry.glsl))
       fragment = ::GL::FragmentShader.new(fragment_source)
       vertex.compile
       fragment.compile

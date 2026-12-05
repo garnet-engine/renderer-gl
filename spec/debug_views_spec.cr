@@ -134,11 +134,12 @@ describe "OpenGL debug views" do
     end
   end
 
-  it "reports GPU timings as unavailable" do
+  it "reports GPU timings on desktop OpenGL" do
     Garnet::Platform::GLFWHost.open(8, 8, "GPU timings", visible: false) do |_host|
       renderer = Garnet::OpenGL::Renderer.new
       begin
-        renderer.gpu_timings.should be_nil
+        timings = renderer.gpu_timings.should_not be_nil
+        timings.enabled?.should be_false
       ensure
         renderer.close
       end

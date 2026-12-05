@@ -103,6 +103,34 @@ describe "Garnet::OpenGL::Renderer Tier 1 Graphics" do
         timings.frames.should be > 0
         timings.latest.should_not be_empty
 
+        # GPU MorphTarget3D vertex displacement
+        offscreen_pos = GG::Stream(Float32).new([
+          5_f32, -1_f32, 0_f32, 7_f32, -1_f32, 0_f32, 7_f32, 1_f32, 0_f32, 5_f32, 1_f32, 0_f32,
+        ])
+        shift_delta = GG::Stream(Float32).new([
+          -6_f32, 0_f32, 0_f32, -6_f32, 0_f32, 0_f32, -6_f32, 0_f32, 0_f32, -6_f32, 0_f32, 0_f32,
+        ])
+        morph_mesh = GG::Mesh3D.new(offscreen_pos, GG::Stream(UInt32).new([0_u32, 1_u32, 2_u32, 0_u32, 2_u32, 3_u32]),
+          morph_targets: [GG::MorphTarget3D.new(shift_delta)])
+        unlit_white = GG::Material3D.new(unlit: true, tint: Garnet::Color::WHITE)
+        f_unmorphed = GG::Frame3D.new([GG::Draw3D.new(morph_mesh, Garnet::Math::Mat4.identity, material: unlit_white, morph_weights: [0_f32])],
+          vp, GG::RenderTarget.new(32, 32), Garnet::Color::BLACK, environment: dark_env, eye: eye)
+        gl_center_rgb(renderer.readback(renderer.render(f_unmorphed)))[0].should eq(0_u8)
+        f_morphed = GG::Frame3D.new([GG::Draw3D.new(morph_mesh, Garnet::Math::Mat4.identity, material: unlit_white, morph_weights: [1_f32])],
+          vp, GG::RenderTarget.new(32, 32), Garnet::Color::BLACK, environment: dark_env, eye: eye)
+        gl_center_rgb(renderer.readback(renderer.render(f_morphed)))[0].should be > 200_u8
+
+        # Box-projected cubemap ReflectionProbe3D
+        cube = GG::CubeMapData.solid(2, Garnet::Color.new(0_f32, 0.3_f32, 1_f32, 1_f32))
+        refl_probe = GG::ReflectionProbe3D.new(bounds, cubemap: cube, intensity: 1.5_f32)
+        mirror = GG::Material3D.new(physical: GG::PhysicalMaterial3D.new(metallic: 1_f32, roughness: 0.05_f32))
+        refl_frame = GG::Frame3D.new([GG::Draw3D.new(mesh, Garnet::Math::Mat4.identity, material: mirror)],
+          vp, GG::RenderTarget.new(32, 32), Garnet::Color::BLACK, environment: dark_env, eye: eye)
+        refl_frame.reflection_probe = refl_probe
+        rr, _rg, rb = gl_center_rgb(renderer.readback(renderer.render(refl_frame)))
+        rb.should be > 150_u8
+        rr.should be < 20_u8
+
         if renderer.features.compute?
           grid = GG::ClusterGrid3D.new(4, 4, 4)
           pass, grid_buf, _index_buf = grid.build_compute_pass(

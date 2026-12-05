@@ -37,7 +37,8 @@ module Garnet::OpenGL
       render_scope do
         shadow_image, bound, cascades = shadow_inputs_3d(frame)
         shadow = prepare(shadow_image)
-        specular = prepare(frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+        refl_probe = frame.active_reflection_probe
+        specular = prepare(refl_probe.try(&.environment) || frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
         probe_texture = prepare(frame.probe_volume.try(&.atlas_texture) || Graphics::Drawing.white)
         cluster_texture = prepare(frame.environment.extra_lights_texture || Graphics::Drawing.white)
         draws = Graphics::DrawBatch3D.collect(resolve_draws_3d(frame), @batch_pool)
@@ -229,7 +230,8 @@ module Garnet::OpenGL
         clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: shadow_texture.bottom_up?,
         debug_view: frame.debug_view, previous_view_projection: frame.previous_view_projection,
         probe_volume: frame.probe_volume, probe_bottom_up: probe_texture.bottom_up?,
-        extra_light_count: frame.environment.extra_light_count, extra_lights_bottom_up: cluster_texture.bottom_up?)
+        extra_light_count: frame.environment.extra_light_count, extra_lights_bottom_up: cluster_texture.bottom_up?,
+        reflection_probe: frame.active_reflection_probe)
       stage_uniforms_3d(frame, draws)
       current = nil
       reset_draw_state_3d
@@ -462,6 +464,11 @@ module Garnet::OpenGL
       if (start = parameter_offset) && (param_size = material.program.try(&.parameter_size) || material.vertex.try(&.parameter_size))
         uniform.bind_buffer_range(PARAMETER_BINDING_3D, buffer, LibGL::IntPtr.new(start), LibGL::IntPtr.new(param_size)) if param_size > 0
       end
+      morph_tex = prepare(mesh.morph_atlas_texture || Graphics::Drawing.white)
+      @context.active_texture(LibGL::TEXTURE0 + MORPH_TARGETS_UNIT_3D)
+      morph_tex.handle.bind(::GL::Texture::Target::Texture2D)
+      @context.bind_sampler(MORPH_TARGETS_UNIT_3D, map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest)))
+      @context.active_texture(LibGL::TEXTURE0)
       unless @state_material == material
         resolved = prepare(material.texture || Graphics::Drawing.white)
         @context.active_texture(LibGL::TEXTURE0)
@@ -475,10 +482,11 @@ module Garnet::OpenGL
       @context.draw_elements_instanced(LibGL::TRIANGLES, mesh.indices.size, LibGL::UNSIGNED_INT, Pointer(Void).new(@state_index_offset.to_u64), batch.size)
     end
 
-    DRAW_BINDING_3D      = Graphics::Shaders::Mesh3D::BINDINGS["draw"].to_u32
-    PARAMETER_BINDING_3D = 9_u32
-    PHYSICAL_MAPS_3D     = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
-    LIGHTMAP_UNIT_3D     = Graphics::Shaders::Mesh3D::BINDINGS["lightmapImage"].to_u32
+    DRAW_BINDING_3D       = Graphics::Shaders::Mesh3D::BINDINGS["draw"].to_u32
+    PARAMETER_BINDING_3D  = 9_u32
+    PHYSICAL_MAPS_3D      = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
+    LIGHTMAP_UNIT_3D      = Graphics::Shaders::Mesh3D::BINDINGS["lightmapImage"].to_u32
+    MORPH_TARGETS_UNIT_3D = Graphics::Shaders::Mesh3D::BINDINGS["morphTargetsImage"].to_u32
 
     private def bind_physical_maps(material) : Nil
       material.physical_maps.each_with_index do |map, index|

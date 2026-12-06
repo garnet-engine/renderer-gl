@@ -38,9 +38,13 @@ module Garnet::OpenGL
         shadow_image, bound, cascades = shadow_inputs_3d(frame)
         shadow = prepare(shadow_image)
         refl_probe = frame.active_reflection_probe
-        specular = prepare(refl_probe.try(&.environment) || frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+        specular = prepare(frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+        refl_probe_tex = prepare(refl_probe.try(&.environment) || Graphics::Drawing.white)
         probe_texture = prepare(frame.probe_volume.try(&.atlas_texture) || Graphics::Drawing.white)
         cluster_texture = prepare(frame.environment.extra_lights_texture || Graphics::Drawing.white)
+        cluster_grid_tex = prepare(
+          (frame.environment.extra_light_count > 0 && (grid = frame.cluster_grid) && grid.light_count > 0) ? grid.atlas_texture : Graphics::Drawing.white
+        )
         draws = Graphics::DrawBatch3D.collect(resolve_draws_3d(frame), @batch_pool)
         target = frame.target
         maximum = {@max_texture_size, @max_renderbuffer_size}.min
@@ -60,7 +64,8 @@ module Garnet::OpenGL
           raise Graphics::BackendError.new("Incomplete 3D graphics framebuffer") if CHECK_ERRORS && !framebuffer.complete?
           pass_name = @__pass_hint || (frame.output.mask? ? "outline" : (frame.clip_plane ? "reflection" : "scene"))
           time_gl_pass(pass_name) do
-            paint_3d(frame, draws, shadow, specular, probe_texture, cluster_texture, bound, cascades, depth_3d(target), framebuffer, samples > 1)
+            paint_3d(frame, draws, shadow, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex,
+              bound, cascades, depth_3d(target), framebuffer, samples > 1)
             resolve_color_3d(target, framebuffer, output) if samples > 1
           end
           check_error
@@ -193,7 +198,8 @@ module Garnet::OpenGL
     # Paints *frame* into *scene_fbo*. With *multisampled*, the framebuffer
     # holds multisampled renderbuffers and *depth* receives a resolve of the
     # opaque depth for the passes that read it.
-    private def paint_3d(frame, draws, shadow_texture, specular, probe_texture, cluster_texture, bound, cascades, depth, scene_fbo, multisampled = false)
+    private def paint_3d(frame, draws, shadow_texture, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex,
+                         bound, cascades, depth, scene_fbo, multisampled = false)
       vao = @vao_3d ||= ::GL::VertexArray.new
       @context.disable(0x8DB9_u32) unless profile.gles?
       @context.enable(LibGL::MULTISAMPLE) if multisampled && !profile.gles?
@@ -214,7 +220,7 @@ module Garnet::OpenGL
       @context.clear(LibGL::COLOR_BUFFER_BIT | LibGL::DEPTH_BUFFER_BIT)
       @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
       vao.bind
-      bind_frame_textures_3d(shadow_texture, specular, probe_texture, cluster_texture)
+      bind_frame_textures_3d(shadow_texture, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex)
       environment = frame.environment.uniforms(frame.eye)
       environment[87] = 1_f32 if specular.bottom_up?
       edges = frame.edges if frame.output.color?
@@ -231,7 +237,8 @@ module Garnet::OpenGL
         debug_view: frame.debug_view, previous_view_projection: frame.previous_view_projection,
         probe_volume: frame.probe_volume, probe_bottom_up: probe_texture.bottom_up?,
         extra_light_count: frame.environment.extra_light_count, extra_lights_bottom_up: cluster_texture.bottom_up?,
-        reflection_probe: frame.active_reflection_probe)
+        reflection_probe: frame.active_reflection_probe, reflection_probe_bottom_up: refl_probe_tex.bottom_up?,
+        cluster_grid: frame.cluster_grid, cluster_grid_bottom_up: cluster_grid_tex.bottom_up?)
       stage_uniforms_3d(frame, draws)
       current = nil
       reset_draw_state_3d
@@ -253,7 +260,7 @@ module Garnet::OpenGL
             @context.active_texture(LibGL::TEXTURE0)
           end
           # The passes above reuse texture units the mesh programs read.
-          bind_frame_textures_3d(shadow_texture, specular, probe_texture, cluster_texture)
+          bind_frame_textures_3d(shadow_texture, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex)
           vao.bind
           current = nil
         end
@@ -320,28 +327,25 @@ module Garnet::OpenGL
       {% end %}
     end
 
-    # Binds the shadow atlas, specular environment, SH9 probe volume, and
-    # Forward+ extra-light table every mesh program reads.
-    private def bind_frame_textures_3d(shadow_texture, specular, probe_texture, cluster_texture) : Nil
+    # Binds the shadow atlas, specular environment, reflection probe, SH9 probe
+    # volume, Forward+ extra-light table, and cluster grid lookup every mesh program reads.
+    private def bind_frame_textures_3d(shadow_texture, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex) : Nil
       bindings = Graphics::Shaders::Mesh3D::BINDINGS
       nearest = map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest))
-      shadow_unit = bindings["shadowImage"].to_u32
-      @context.active_texture(LibGL::TEXTURE0 + shadow_unit)
-      shadow_texture.handle.bind(::GL::Texture::Target::Texture2D)
-      @context.bind_sampler(shadow_unit, nearest)
-      specular_unit = bindings["specularImage"].to_u32
-      @context.active_texture(LibGL::TEXTURE0 + specular_unit)
-      specular.handle.bind(::GL::Texture::Target::Texture2D)
-      @context.bind_sampler(specular_unit, map_sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)))
-      probe_unit = bindings["probeVolumeImage"].to_u32
-      @context.active_texture(LibGL::TEXTURE0 + probe_unit)
-      probe_texture.handle.bind(::GL::Texture::Target::Texture2D)
-      @context.bind_sampler(probe_unit, nearest)
-      cluster_unit = bindings["clusterDataImage"].to_u32
-      @context.active_texture(LibGL::TEXTURE0 + cluster_unit)
-      cluster_texture.handle.bind(::GL::Texture::Target::Texture2D)
-      @context.bind_sampler(cluster_unit, nearest)
+      repeat_u = map_sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat))
+      bind_frame_unit_3d(bindings["shadowImage"].to_u32, shadow_texture, nearest)
+      bind_frame_unit_3d(bindings["specularImage"].to_u32, specular, repeat_u)
+      bind_frame_unit_3d(bindings["reflectionProbeImage"].to_u32, refl_probe_tex, repeat_u)
+      bind_frame_unit_3d(bindings["probeVolumeImage"].to_u32, probe_texture, nearest)
+      bind_frame_unit_3d(bindings["clusterDataImage"].to_u32, cluster_texture, nearest)
+      bind_frame_unit_3d(bindings["clusterGridImage"].to_u32, cluster_grid_tex, nearest)
       @context.active_texture(LibGL::TEXTURE0)
+    end
+
+    private def bind_frame_unit_3d(unit : UInt32, texture, sampler : ::GL::Sampler) : Nil
+      @context.active_texture(LibGL::TEXTURE0 + unit)
+      texture.handle.bind(::GL::Texture::Target::Texture2D)
+      @context.bind_sampler(unit, sampler)
     end
 
     # Packs every batch's Draw3D block (and material parameters) into one

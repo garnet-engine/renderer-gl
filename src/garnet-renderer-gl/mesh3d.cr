@@ -42,8 +42,9 @@ module Garnet::OpenGL
         refl_probe_tex = prepare(refl_probe.try(&.environment) || Graphics::Drawing.white)
         probe_texture = prepare(frame.probe_volume.try(&.atlas_texture) || Graphics::Drawing.white)
         cluster_texture = prepare(frame.environment.extra_lights_texture || Graphics::Drawing.white)
+        grid = frame.cluster_grid
         cluster_grid_tex = prepare(
-          (frame.environment.extra_light_count > 0 && (grid = frame.cluster_grid) && grid.light_count > 0) ? grid.atlas_texture : Graphics::Drawing.white
+          (frame.environment.extra_light_count > 0 && grid && grid.light_count > 0) ? grid.atlas_texture : Graphics::Drawing.white
         )
         draws = Graphics::DrawBatch3D.collect(resolve_draws_3d(frame), @batch_pool)
         target = frame.target

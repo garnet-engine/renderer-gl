@@ -287,7 +287,7 @@ module Garnet::OpenGL
             bind_compute_resource(entry.binding.to_u32, entry.resource, temp_ubos)
           end
           @context.dispatch_compute(pass.groups_x.to_u32, pass.groups_y.to_u32, pass.groups_z.to_u32)
-          @context.memory_barrier(LibGL::SHADER_STORAGE_BARRIER_BIT)
+          @context.memory_barrier(LibGL::SHADER_STORAGE_BARRIER_BIT | LibGL::SHADER_IMAGE_ACCESS_BARRIER_BIT | LibGL::TEXTURE_FETCH_BARRIER_BIT)
           check_error
         ensure
           LibGL.use_program(0_u32)
@@ -1459,6 +1459,10 @@ module Garnet::OpenGL
 
     private def prepare_source(source : Graphics::NativeTextureSource, resource) : NativeTexture
       raise Graphics::IncompatibleDevice.new("No native texture import path for this source")
+    end
+
+    private def prepare_source(source : Graphics::StorageImageSource, resource) : NativeTexture
+      NativeTexture.new(@device, prepare_storage_image(source.image), resource.info)
     end
 
     # Allocates (once, cached like decoded textures) and refreshes the GPU

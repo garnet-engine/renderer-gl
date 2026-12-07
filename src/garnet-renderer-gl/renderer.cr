@@ -4,11 +4,9 @@ require "weak_ref"
 
 module Garnet::OpenGL
   # Whether the renderer checks `glGetError` and framebuffer completeness as it
-  # goes. Both force a synchronous round trip to the GPU process in WebGL,
-  # where they cost more than the frame's draws (14% of a web frame for
-  # glGetError alone), so web builds skip them unless GARNET_GL_CHECK is set.
-  # WebGL still reports errors in the browser console.
-  CHECK_ERRORS = {{ !flag?(:wasm32) }} || !ENV["GARNET_GL_CHECK"]?.nil?
+  # goes. Both force a synchronous round trip to the driver/GPU, so release and
+  # web builds skip them unless GARNET_GL_CHECK is set.
+  CHECK_ERRORS = {{ !flag?(:release) && !flag?(:wasm32) }} || !ENV["GARNET_GL_CHECK"]?.nil?
 
   class Device
     getter? closed = false
@@ -61,21 +59,27 @@ module Garnet::OpenGL
     include Graphics::ResidentCache
 
     private def maintain_render_storage : Nil
+      @shadow_atlas_busy_3d = false
       trim_resident_storage
     end
 
     private def finish_cache_release : Nil
-      @context.finish
-      flush_deferred_slab_frees
+      # GL texture and standalone buffer deletions are driver-deferred, and
+      # slab sub-allocations age through `@slab_free_ring` across presents so
+      # live frames never stall on `glFinish`.
       nil
     end
 
     private def discard_cached_buffer(handle : BufferSlice) : Nil
-      handle.release
+      if handle.slab
+        @deferred_slab_frees << handle
+      else
+        handle.buffer.delete
+      end
       nil
     end
 
-    # `perform_releases` calls `finish_cache_release` (glFinish) first.
+    # OpenGL defers texture storage reclamation until in-flight commands finish.
     private def release_cached_texture(native : NativeTexture) : Nil
       native.handle.delete
       nil
@@ -194,6 +198,8 @@ module Garnet::OpenGL
     @float_slabs = [] of BufferSlab
     @index_slabs = [] of BufferSlab
     @deferred_slab_frees = [] of BufferSlice
+    @slab_free_ring_1 = [] of BufferSlice
+    @slab_free_ring_2 = [] of BufferSlice
     # One linked 2D program per fragment stage, each with `DRAW2D_VERTEX`;
     # `Draw` links at start-up and effects on first use.
     @programs_2d = {} of Graphics::Draw2DStage => ::GL::Program
@@ -206,6 +212,7 @@ module Garnet::OpenGL
     @uniforms_2d = Graphics::Draw2DUniforms.new
     @vao : ::GL::VertexArray
     @context : ::GL::Context
+    @gl_get_string : Proc(UInt32, Pointer(UInt8))
     @closed = false
     @max_anisotropy = 1_f32
     @texture_formats = Set(Graphics::TextureFormat).new
@@ -215,102 +222,55 @@ module Garnet::OpenGL
     @frame_targets : Graphics::TransientTargets?
     @borrowing_targets = false
     @supports_compute = false
-    @gpu_timings = Graphics::GPUTimings.new
-    @gpu_timing_active = false
-    @gpu_query_pool = [] of UInt32
-    @gpu_frame_queries = [] of Tuple(String, UInt32)
-    @gpu_pending_frames = Deque(Array(Tuple(String, UInt32))).new
     @compute_programs = {} of String => UInt32
     @storage_buffers = {} of UInt64 => Tuple(WeakRef(Graphics::StorageBuffer), ::GL::Buffer)
     @storage_images = {} of UInt64 => Tuple(WeakRef(Graphics::StorageImage), ::GL::Texture)
+    @gpu_timer : GpuTimer? = nil
 
     def features : Graphics::RendererFeatures
       @supports_compute ? Graphics::RendererFeatures.modern : Graphics::RendererFeatures.compatibility
     end
 
+    # Per-pass hardware GPU timings (`GL_TIMESTAMP` / `GL_TIME_ELAPSED`,
+    # `GL_SAMPLES_PASSED`, `GL_PRIMITIVES_GENERATED`) on desktop OpenGL 3.3+,
+    # or `nil` on GLES/WebGL.
     def gpu_timings : Graphics::GPUTimings?
       {% if flag?(:wasm32) %}
         nil
       {% else %}
-        profile.gles? ? nil : @gpu_timings
+        @gpu_timer.try(&.timings)
       {% end %}
     end
 
-    private def render_scope(&)
-      outermost = !render_storage_active?
-      begin
-        super { yield }
-      ensure
-        finish_timing_frame if outermost && !@closed
+    # Estimated resident OpenGL GPU memory in bytes across cached textures,
+    # vertex/index buffer slabs, standalone buffers, and transient targets.
+    def vram_bytes : Int64
+      total = 0_i64
+      @textures.each_value do |entry|
+        native = entry.native
+        base = native.info.width.to_i64 * native.info.height * native.info.format.bytes_per_pixel
+        total += native.levels > 1 ? (base * 4) // 3 : base
       end
+      @float_slabs.each { |slab| total += slab.capacity.to_i64 }
+      @index_slabs.each { |slab| total += slab.capacity.to_i64 }
+      @floats.each_value { |entry| total += entry.handle.size.to_i64 if entry.handle.slab.nil? }
+      @indices.each_value { |entry| total += entry.handle.size.to_i64 if entry.handle.slab.nil? }
+      if targets = @frame_targets
+        total += targets.active_bytes + targets.idle_bytes
+      end
+      total
     end
 
-    private def time_gl_pass(name : String, &)
-      {% if flag?(:wasm32) %}
+    private def end_gpu_timing_frame : Nil
+      @gpu_timer.try &.end_frame
+    end
+
+    protected def gpu_scope(name : String, *, count_fragments : Bool = true, &)
+      if timer = @gpu_timer
+        timer.scope(name, count_fragments: count_fragments) { yield }
+      else
         yield
-      {% else %}
-        return yield if profile.gles? || !@gpu_timings.enabled? || @gpu_timing_active
-        query = acquire_timer_query
-        @gpu_timing_active = true
-        LibGL.begin_query(LibGL::TIME_ELAPSED, query)
-        begin
-          yield
-        ensure
-          LibGL.end_query(LibGL::TIME_ELAPSED)
-          @gpu_timing_active = false
-          @gpu_frame_queries << {name, query}
-        end
-      {% end %}
-    end
-
-    private def acquire_timer_query : UInt32
-      return @gpu_query_pool.pop unless @gpu_query_pool.empty?
-      id = 0_u32
-      LibGL.gen_queries(1, pointerof(id))
-      id
-    end
-
-    private def finish_timing_frame : Nil
-      {% unless flag?(:wasm32) %}
-        return if profile.gles?
-        unless @gpu_frame_queries.empty?
-          @gpu_pending_frames << @gpu_frame_queries.dup
-          @gpu_frame_queries.clear
-        end
-        resolve_timer_queries
-      {% end %}
-    end
-
-    private def resolve_timer_queries : Nil
-      {% unless flag?(:wasm32) %}
-        while frame = @gpu_pending_frames.first?
-          last_query = frame.last[1]
-          available = 0
-          LibGL.get_query_object_iv(last_query, LibGL::QUERY_RESULT_AVAILABLE, pointerof(available))
-          break if available == 0
-          @gpu_pending_frames.shift
-          passes = Array(Graphics::GPUPassTiming).new(frame.size)
-          frame.each do |(name, query)|
-            nanos = 0_u64
-            LibGL.get_query_object_ui64v(query, LibGL::QUERY_RESULT, pointerof(nanos))
-            passes << Graphics::GPUPassTiming.new(name, nanos / 1_000_000.0)
-            @gpu_query_pool << query
-          end
-          @gpu_timings.publish(passes) if @gpu_timings.enabled?
-        end
-      {% end %}
-    end
-
-    private def delete_timer_queries : Nil
-      {% unless flag?(:wasm32) %}
-        all = @gpu_query_pool.dup
-        @gpu_query_pool.clear
-        @gpu_frame_queries.each { |(_, q)| all << q }
-        @gpu_frame_queries.clear
-        @gpu_pending_frames.each { |frame| frame.each { |(_, q)| all << q } }
-        @gpu_pending_frames.clear
-        LibGL.delete_queries(all.size, all.to_unsafe) unless all.empty?
-      {% end %}
+      end
     end
 
     def dispatch_compute(pass : Graphics::ComputePass) : Nil
@@ -475,6 +435,7 @@ module Garnet::OpenGL
     def initialize
       @context = ::GL::Context.current
       @profile = ::GL::Profile.current
+      @gl_get_string = Proc(UInt32, Pointer(UInt8)).new(@context.address("glGetString"), Pointer(Void).null)
       version = @context.string(LibGL::VERSION)
       raise Graphics::Error.new("Renderer requires a current OpenGL context") unless version
       major, minor = parse_version(version)
@@ -490,6 +451,7 @@ module Garnet::OpenGL
       @texture_formats = detect_texture_formats(major, minor)
       @max_texture_size = @context.integer(LibGL::MAX_TEXTURE_SIZE)
       @max_renderbuffer_size = @context.integer(LibGL::MAX_RENDERBUFFER_SIZE)
+      @gpu_timer = GpuTimer.new unless profile.gles?
       check_error
     end
 
@@ -662,15 +624,12 @@ module Garnet::OpenGL
     private def render_into(draws : Enumerable(Graphics::Draw), target : Graphics::RenderTarget, destination : Graphics::Texture?) : Graphics::Texture
       check
       raise ArgumentError.new("Render target exceeds device texture limit") if target.width > @max_texture_size || target.height > @max_texture_size
-      framebuffer = nil.as(::GL::Framebuffer?)
       texture = nil.as(::GL::Texture?)
       begin
         texture = destination ? prepare(destination).handle : ::GL::Texture.new
         allocate_color_texture(texture, target.width, target.height, target.format) unless destination
-        framebuffer = ::GL::Framebuffer.new
-        framebuffer.attach(texture)
-        raise Graphics::BackendError.new("Incomplete graphics framebuffer") if CHECK_ERRORS && !framebuffer.complete?
-        time_gl_pass(@__pass_hint || "2d") { paint(draws, target.width, target.height) }
+        bind_fbo_for_texture_2d(texture)
+        gpu_scope(@__pass_hint || "2d") { paint(draws, target.width, target.height) }
         check_error
         return destination if destination
         info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
@@ -679,11 +638,13 @@ module Garnet::OpenGL
 
         self.texture(native)
       rescue error
-        texture.try(&.delete) unless destination
+        if !destination && (tex = texture)
+          release_fbo_for_texture_2d(tex.to_unsafe)
+          tex.delete
+        end
         raise error
       ensure
         ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
-        framebuffer.try(&.delete)
       end
     end
 
@@ -856,29 +817,81 @@ module Garnet::OpenGL
     def present(draws : Enumerable(Graphics::Draw), width : Int32, height : Int32)
       check
       return if width <= 0 || height <= 0
-      # Explicit releases wait a whole present, then `glFinish` before deletion.
-      release_cycle do
-        render_scope do
-          ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
-          # Enable conversion on sRGB-capable default framebuffers.
-          @context.enable(0x8DB9_u32) unless profile.gles? # GL_FRAMEBUFFER_SRGB (missing in old bindings)
-          paint(draws, width, height, screen: true)
-          check_error
+      profiler = @__frame_profiler
+      pass_hint = @__pass_hint
+      recording = !pass_hint.nil? && !profiler.nil? && profiler.recording?
+      pass_started = recording ? Time.instant : nil
+      pass_alloc_start = recording ? profiler.not_nil!.push_pass_alloc : 0_i64
+      pass_alloc_popped = false
+      begin
+        # Explicit releases wait a whole present, then `glFinish` before deletion.
+        release_cycle do
+          render_scope do
+            ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
+            # Enable conversion on sRGB-capable default framebuffers.
+            @context.enable(0x8DB9_u32) unless profile.gles? # GL_FRAMEBUFFER_SRGB (missing in old bindings)
+            if pass_hint
+              gpu_scope(pass_hint, count_fragments: false) { paint(draws, width, height, screen: true) }
+            else
+              paint(draws, width, height, screen: true)
+            end
+            check_error
+          end
+        end
+        if recording
+          draw_count, instances, triangles = Graphics::FrameProfiler.stats_for_2d(draws)
+          alloc_self = profiler.not_nil!.pop_pass_alloc(pass_alloc_start)
+          pass_alloc_popped = true
+          elapsed_ms = (Time.instant - pass_started.not_nil!).total_milliseconds
+          profiler.not_nil!.record_pass(Graphics::RenderPassDump.new(pass_hint.not_nil!, width, height, 1,
+            "rgba8", draw_count, instances, triangles, elapsed_ms, allocated_bytes: alloc_self))
+        end
+      ensure
+        if recording && !pass_alloc_popped
+          profiler.not_nil!.pop_pass_alloc(pass_alloc_start)
         end
       end
+      advance_deferred_slab_frees
       auto_collect
     end
 
-    # Safe conservative baseline: wait for GPU completion before cache deletion.
-    # Call at maintenance points even when the scene isn't repainting.
+    # Non-blocking periodic cache sweep used by `auto_collect`: deletes dead GL
+    # textures and standalone buffers immediately (driver-deferred by OpenGL)
+    # and routes dead slab slices through the multi-frame ring so live frames
+    # never stall on `glFinish`.
+    private def collect_automatic : Nil
+      check
+      @textures.reject! do |key, entry|
+        dead = entry.source.value.nil?
+        if dead
+          resource_residency.remove({0_u8, key})
+          release_fbo_for_texture_2d(entry.native.handle.to_unsafe)
+          entry.native.handle.delete
+        end
+        dead
+      end
+      @context.collect_garbage
+      collect_streams_deferred(@floats, 1_u8)
+      collect_streams_deferred(@indices, 2_u8)
+      trim_buffer_slabs(@float_slabs)
+      trim_buffer_slabs(@index_slabs)
+      trim_resident_storage
+    end
+
+    # Safe conservative baseline: wait for GPU completion before synchronous
+    # slab reuse. Call at maintenance points even when the scene isn't repainting.
     def collect
       check
-      @context.finish
+      has_slab_work = !@deferred_slab_frees.empty? || !@slab_free_ring_1.empty? || !@slab_free_ring_2.empty? ||
+                      @floats.any? { |_, entry| entry.source.value.nil? && !entry.handle.slab.nil? } ||
+                      @indices.any? { |_, entry| entry.source.value.nil? && !entry.handle.slab.nil? }
+      @context.finish if has_slab_work
       flush_deferred_slab_frees
       @textures.reject! do |key, entry|
         dead = entry.source.value.nil?
         if dead
           resource_residency.remove({0_u8, key})
+          release_fbo_for_texture_2d(entry.native.handle.to_unsafe)
           entry.native.handle.delete
         end
         dead
@@ -905,8 +918,13 @@ module Garnet::OpenGL
       check
       @context.finish
       @deferred_slab_frees.clear
+      @slab_free_ring_1.clear
+      @slab_free_ring_2.clear
       clear_transient_targets
       @frame_targets.try(&.clear)
+      @fbo_for_tex_2d.each_value(&.delete)
+      @fbo_for_tex_2d.clear
+      clear_shadow_atlas_cache_3d
       @textures.clear
       @storage_buffers.each_value(&.[1].delete)
       @storage_buffers.clear
@@ -921,7 +939,9 @@ module Garnet::OpenGL
     end
 
     private def destroy_transient(texture : Graphics::Texture) : Nil
-      prepare(texture).handle.delete
+      handle = prepare(texture).handle
+      release_fbo_for_texture_2d(handle.to_unsafe)
+      handle.delete
       nil
     end
 
@@ -937,6 +957,8 @@ module Garnet::OpenGL
       drop_releases
       evict
       close_3d
+      @gpu_timer.try &.close
+      @gpu_timer = nil
       @device.close
       @vao.clear_buffers
       @vao.delete
@@ -946,12 +968,53 @@ module Garnet::OpenGL
         @compute_programs.each_value { |prog_id| LibGL.delete_program(prog_id) }
       {% end %}
       @compute_programs.clear
-      delete_timer_queries
       @draw_uniforms.try &.delete
       @default_paint_uniforms.try &.delete
       @staged_2d_draws.clear
+      @fbo_2d_pool.each(&.delete)
+      @fbo_2d_pool.clear
+      @fbo_for_tex_2d.each_value(&.delete)
+      @fbo_for_tex_2d.clear
       @context.collect_garbage
       @closed = true
+    end
+
+    @fbo_2d_pool = [] of ::GL::Framebuffer
+    @fbo_for_tex_2d = {} of UInt32 => ::GL::Framebuffer
+
+    # Keeps one pre-attached FBO per color texture so multi-pass post chains
+    # (such as the 15-pass bloom pyramid) switch FBOs without mutating FBO
+    # attachments on every pass, avoiding driver render-pass invalidation.
+    private def bind_fbo_for_texture_2d(texture : ::GL::Texture) : Nil
+      tex_id = texture.to_unsafe
+      if existing = @fbo_for_tex_2d[tex_id]?
+        ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).bind_framebuffer(existing)
+        return
+      end
+      if @fbo_for_tex_2d.size >= 64
+        _, oldest = @fbo_for_tex_2d.shift
+        oldest.delete
+      end
+      fbo = ::GL::Framebuffer.new
+      fbo.attach(texture)
+      raise Graphics::BackendError.new("Incomplete graphics framebuffer") if CHECK_ERRORS && !fbo.complete?
+      @fbo_for_tex_2d[tex_id] = fbo
+    end
+
+    private def release_fbo_for_texture_2d(tex_id : UInt32) : Nil
+      @fbo_for_tex_2d.delete(tex_id).try(&.delete)
+    end
+
+    private def acquire_fbo_2d : ::GL::Framebuffer
+      @fbo_2d_pool.pop? || ::GL::Framebuffer.new
+    end
+
+    private def release_fbo_2d(fbo : ::GL::Framebuffer) : Nil
+      if @fbo_2d_pool.size < 8
+        @fbo_2d_pool << fbo
+      else
+        fbo.delete
+      end
     end
 
     # Stream uploads reuse one scratch buffer.
@@ -960,7 +1023,8 @@ module Garnet::OpenGL
     private def check
       raise Graphics::ClosedError.new("Renderer is closed") if @closed
       raise Graphics::Error.new("Renderer used outside owner thread") unless Thread.current == @owner
-      raise Graphics::Error.new("Renderer requires its current context") if @context.string(LibGL::VERSION).nil?
+      return if render_storage_active?
+      raise Graphics::Error.new("Renderer requires its current context") if @gl_get_string.call(LibGL::VERSION).null?
     end
 
     private def check_error
@@ -1018,15 +1082,30 @@ module Garnet::OpenGL
       @context.disable(LibGL::DEPTH_TEST)
       @context.disable(LibGL::CULL_FACE)
       @context.disable(LibGL::SCISSOR_TEST)
-      @context.enable(LibGL::BLEND)
-      @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
-      @context.clear_color(0_f32, 0_f32, 0_f32, 0_f32)
-      @context.clear(LibGL::COLOR_BUFFER_BIT)
-      program_2d(Graphics::Draw2DFragment::Draw).use
-      last_fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw
+      fullscreen_overwrite = draws.is_a?(Indexable(Graphics::Draw)) && draws.size == 1 && begin
+        d0 = draws.unsafe_fetch(0)
+        d0.mesh.positions.same?(Graphics::Drawing::QUAD.positions) &&
+        d0.transform == SURFACE_DRAW_TRANSFORM &&
+        d0.drawing_scissor.nil? &&
+        d0.blend.source_over?
+      end
+      if fullscreen_overwrite
+        # A single SourceOver fullscreen quad over (0,0,0,0) writes src
+        # verbatim, so skipping glClear + GL_BLEND avoids clear + RMW bandwidth.
+        @context.disable(LibGL::BLEND)
+      else
+        @context.enable(LibGL::BLEND)
+        @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
+        @context.clear_color(0_f32, 0_f32, 0_f32, 0_f32)
+        @context.clear(LibGL::COLOR_BUFFER_BIT)
+      end
+      last_fragment : Graphics::Draw2DStage? = nil
       @vao.bind
       # Texture parameters filter 2D draws; drop sampler objects 3D passes bound.
-      Draw2DShaders::BINDINGS.each { |name, unit| @context.bind_sampler(unit.to_u32, ::GL::Sampler.new(0_u32)) unless Draw2DShaders::GL_BLOCKS.has_key?(name) }
+      empty_sampler = ::GL::Sampler.new(0_u32)
+      @context.bind_sampler(0_u32, empty_sampler)
+      @context.bind_sampler(MASK_UNIT_2D, empty_sampler)
+      @context.bind_sampler(TINT_UNIT_2D, empty_sampler)
       @context.active_texture(LibGL::TEXTURE0)
       scissor = nil.as(Graphics::DrawingScissor?)
       last_blend : Graphics::DirectBlend? = Graphics::DirectBlend::SourceOver
@@ -1328,9 +1407,32 @@ module Garnet::OpenGL
     end
 
     private def flush_deferred_slab_frees : Nil
-      return if @deferred_slab_frees.empty?
-      @deferred_slab_frees.each(&.release)
-      @deferred_slab_frees.clear
+      unless @slab_free_ring_2.empty?
+        @slab_free_ring_2.each(&.release)
+        @slab_free_ring_2.clear
+      end
+      unless @slab_free_ring_1.empty?
+        @slab_free_ring_1.each(&.release)
+        @slab_free_ring_1.clear
+      end
+      unless @deferred_slab_frees.empty?
+        @deferred_slab_frees.each(&.release)
+        @deferred_slab_frees.clear
+      end
+    end
+
+    # Ages slab sub-allocations across two completed presents before returning
+    # their byte ranges to the slab allocator, so unsynchronized map uploads
+    # never overwrite ranges the GPU is still reading without calling glFinish.
+    private def advance_deferred_slab_frees : Nil
+      unless @slab_free_ring_2.empty?
+        @slab_free_ring_2.each(&.release)
+        @slab_free_ring_2.clear
+      end
+      recycled = @slab_free_ring_2
+      @slab_free_ring_2 = @slab_free_ring_1
+      @slab_free_ring_1 = @deferred_slab_frees
+      @deferred_slab_frees = recycled
     end
 
     private def trim_buffer_slabs(slabs : Array(BufferSlab)) : Nil
@@ -1480,6 +1582,17 @@ module Garnet::OpenGL
         dead = entry.source.value.nil?
         resource_residency.remove({kind, key}) if dead
         entry.handle.release if dead
+        dead
+      end
+    end
+
+    private def collect_streams_deferred(cache, kind : UInt8)
+      cache.reject! do |key, entry|
+        dead = entry.source.value.nil?
+        if dead
+          resource_residency.remove({kind, key})
+          discard_cached_buffer(entry.handle)
+        end
         dead
       end
     end

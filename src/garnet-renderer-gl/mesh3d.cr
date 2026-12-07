@@ -18,14 +18,248 @@ module Garnet::OpenGL
     @screen_uniforms_3d : ::GL::Buffer?
     @uniforms_3d = Graphics::Mesh3DUniforms.new
     @uniform_bytes_3d = IO::Memory.new
-    # Each batch's Draw3D block and parameter block offsets in `@uniform_buffer_3d`.
-    @uniform_offsets_3d = Hash(Graphics::DrawBatch3D, Tuple(Int32, Int32?)).new.compare_by_identity
+    # Each batch's Draw3D block and parameter block offsets in `@uniform_buffer_3d`,
+    # indexed in exact `draws` order to avoid per-draw hash lookups.
+    @uniform_offsets_3d = [] of Tuple(Int32, Int32?)
     @uniform_alignment_3d = 0
 
     @batch_pool = Graphics::DrawBatch3D::Pool.new
+    @fbo_3d_pool = [] of ::GL::Framebuffer
+    @shadow_draws_3d = [] of Graphics::Draw3D
+    @phase_first_3d = [] of Tuple(Graphics::DrawBatch3D, Int32)
+    @phase_last_3d = [] of Tuple(Graphics::DrawBatch3D, Int32)
+    EMPTY_PHASE_3D = [] of Tuple(Graphics::DrawBatch3D, Int32)
+    # Persistent primary shadow atlas + per-cascade fingerprints so unchanged
+    # shadow cascades skip redundant depth rendering without visual change.
+    @shadow_atlas_cache_3d : Tuple(Int32, Int32, Graphics::Texture, ::GL::Framebuffer, ::GL::Texture)? = nil
+    @shadow_slot_keys_3d = [] of Tuple(Garnet::Math::Mat4, Int32, UInt64)
+    @shadow_atlas_busy_3d = false
+
+    private def acquire_fbo_3d : ::GL::Framebuffer
+      @fbo_3d_pool.pop? || ::GL::Framebuffer.new
+    end
+
+    private def release_fbo_3d(fbo : ::GL::Framebuffer) : Nil
+      if @fbo_3d_pool.size < 8
+        @fbo_3d_pool << fbo
+      else
+        fbo.delete
+      end
+    end
 
     private def supports_transient_3d? : Bool
       true
+    end
+
+    private def clear_shadow_atlas_cache_3d : Nil
+      if cached = @shadow_atlas_cache_3d
+        _, _, tex, fbo, depth = cached
+        fbo.delete
+        depth.delete
+        if source = tex.resource.source.as?(TextureSource)
+          release_fbo_for_texture_2d(source.native.handle.to_unsafe)
+          source.native.handle.delete
+        end
+        @shadow_atlas_cache_3d = nil
+      end
+      @shadow_slot_keys_3d.clear
+    end
+
+    protected def with_shadow_atlas_scope(&)
+      prev = @shadow_atlas_busy_3d
+      begin
+        yield
+      ensure
+        @shadow_atlas_busy_3d = prev
+      end
+    end
+
+    private def shadow_casters_hash_3d(draws : Array(Graphics::Draw3D)) : UInt64
+      h = 14695981039346656037_u64
+      draws.each do |draw|
+        mesh = draw.mesh
+        mat = draw.material
+        h = (h ^ mesh.positions.object_id) &* 1099511628211_u64
+        h = (h ^ mesh.indices.object_id) &* 1099511628211_u64
+        h = (h ^ (mat.double_sided? ? 1_u64 : 0_u64)) &* 1099511628211_u64
+        if mat.alpha.cutout?
+          h = (h ^ (mat.texture.try(&.resource.object_id) || 0_u64)) &* 1099511628211_u64
+          h = (h ^ mat.cutoff.unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        end
+        if skin = draw.skin
+          h = (h ^ skin.object_id) &* 1099511628211_u64
+        end
+        m = draw.transform
+        # Hash the 12 affine elements (row-major 3x4) of the model transform.
+        h = (h ^ m[0, 0].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[0, 1].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[0, 2].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[0, 3].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[1, 0].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[1, 1].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[1, 2].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[1, 3].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[2, 0].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[2, 1].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[2, 2].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+        h = (h ^ m[2, 3].unsafe_as(UInt32).to_u64) &* 1099511628211_u64
+      end
+      h
+    end
+
+    private def render_shadow_atlas_direct_3d(shadow : Graphics::Shadow3D, tile : Graphics::RenderTarget,
+                                              cols : Int32, rows : Int32) : Graphics::Texture?
+      check
+      atlas_w = cols * tile.width
+      atlas_h = rows * tile.height
+      maximum = {@max_texture_size, @max_renderbuffer_size}.min
+      return nil if atlas_w > maximum || atlas_h > maximum
+
+      render_scope do
+        atlas_target = Graphics::RenderTarget.new(atlas_w, atlas_h)
+        use_cache = !@shadow_atlas_busy_3d
+        if use_cache
+          @shadow_atlas_busy_3d = true
+          cached = @shadow_atlas_cache_3d
+          if cached.nil? || cached[0] != atlas_w || cached[1] != atlas_h
+            clear_shadow_atlas_cache_3d
+            tex = ::GL::Texture.new
+            tex.rgba8(atlas_w, atlas_h)
+            info = Graphics::ImageInfo.new(atlas_w, atlas_h, color_space: Graphics::ColorSpace::Linear,
+              alpha_mode: Graphics::AlphaMode::Premultiplied, format: atlas_target.format)
+            atlas_tex = texture(track(tex, info, bottom_up: true))
+            fbo = ::GL::Framebuffer.new
+            depth = ::GL::Texture.new
+            depth.bind(::GL::Texture::Target::Texture2D) do
+              LibGL.tex_image_2d(LibGL::TEXTURE_2D, 0, LibGL::DEPTH_COMPONENT24.to_i32, atlas_w, atlas_h, 0,
+                LibGL::DEPTH_COMPONENT, LibGL::UNSIGNED_INT, Pointer(Void).null)
+              depth.parameter(LibGL::TEXTURE_MIN_FILTER, LibGL::NEAREST.to_i32)
+              depth.parameter(LibGL::TEXTURE_MAG_FILTER, LibGL::NEAREST.to_i32)
+            end
+            fbo.attach(tex)
+            ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0)
+            raise Graphics::BackendError.new("Incomplete 3D shadow atlas framebuffer") if CHECK_ERRORS && !fbo.complete?
+            ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
+            @shadow_atlas_cache_3d = {atlas_w, atlas_h, atlas_tex, fbo, depth}
+            cached = @shadow_atlas_cache_3d
+          end
+          _, _, atlas_tex, framebuffer, atlas_depth = cached.not_nil!
+        else
+          atlas_tex = transient_targets.acquire(atlas_target) do
+            tex = ::GL::Texture.new
+            tex.rgba8(atlas_w, atlas_h)
+            info = Graphics::ImageInfo.new(atlas_w, atlas_h, color_space: Graphics::ColorSpace::Linear,
+              alpha_mode: Graphics::AlphaMode::Premultiplied, format: atlas_target.format)
+            texture(track(tex, info, bottom_up: true))
+          end
+          output = prepare(atlas_tex).handle
+          framebuffer = acquire_fbo_3d
+          atlas_depth = depth_3d(atlas_target)
+          framebuffer.attach(output)
+          ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, atlas_depth, 0)
+          raise Graphics::BackendError.new("Incomplete 3D shadow atlas framebuffer") if CHECK_ERRORS && !framebuffer.complete?
+        end
+
+        white = prepare(Graphics::Drawing.white)
+        fbo_bound = !use_cache
+        begin
+          gpu_scope("shadow") do
+            slot = 0
+            shadow.each_face_projection do |vp|
+              col = slot % cols
+              row = slot // cols
+              vx = col * tile.width
+              vy = (rows - 1 - row) * tile.height
+              shadow.filter_casters_into(vp, @shadow_draws_3d)
+              if use_cache
+                slot_key = {vp, @shadow_draws_3d.size, shadow_casters_hash_3d(@shadow_draws_3d)}
+                if slot < @shadow_slot_keys_3d.size && @shadow_slot_keys_3d[slot] == slot_key
+                  slot += 1
+                  next
+                end
+                if slot < @shadow_slot_keys_3d.size
+                  @shadow_slot_keys_3d[slot] = slot_key
+                else
+                  while @shadow_slot_keys_3d.size < slot
+                    @shadow_slot_keys_3d << {Garnet::Math::Mat4.identity, -1, 0_u64}
+                  end
+                  @shadow_slot_keys_3d << slot_key
+                end
+              end
+              unless fbo_bound
+                ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).bind_framebuffer(framebuffer)
+                fbo_bound = true
+              end
+              face = Graphics::Frame3D.adopt(@shadow_draws_3d, vp, tile, Garnet::Color::WHITE, output: Graphics::Output3D::Depth)
+              profile_3d_pass(face) do
+                draws = Graphics::DrawBatch3D.collect(resolve_draws_3d(face), @batch_pool, depth_only: true)
+                paint_3d(face, draws, white, white, white, white, white, white, EMPTY_SHADOW_FIELDS, EMPTY_CASCADES, atlas_depth, framebuffer,
+                  false, subpass_timing: false, viewport: {vx, vy, tile.width, tile.height})
+              end
+              slot += 1
+            end
+          end
+          @shadow_draws_3d.clear
+          check_error if fbo_bound
+          atlas_tex
+        ensure
+          @shadow_draws_3d.clear
+          @context.disable(LibGL::SCISSOR_TEST) if fbo_bound
+          ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind if fbo_bound
+          release_fbo_3d(framebuffer) unless use_cache
+        end
+      end
+    end
+
+    private def render_shadow_atlas_3d(faces : Array(Graphics::Frame3D), tile : Graphics::RenderTarget,
+                                       cols : Int32, rows : Int32) : Graphics::Texture?
+      check
+      atlas_w = cols * tile.width
+      atlas_h = rows * tile.height
+      maximum = {@max_texture_size, @max_renderbuffer_size}.min
+      return nil if atlas_w > maximum || atlas_h > maximum
+
+      render_scope do
+        atlas_target = Graphics::RenderTarget.new(atlas_w, atlas_h)
+        atlas_tex = transient_targets.acquire(atlas_target) do
+          tex = ::GL::Texture.new
+          tex.rgba8(atlas_w, atlas_h)
+          info = Graphics::ImageInfo.new(atlas_w, atlas_h, color_space: Graphics::ColorSpace::Linear,
+            alpha_mode: Graphics::AlphaMode::Premultiplied, format: atlas_target.format)
+          texture(track(tex, info, bottom_up: true))
+        end
+
+        output = prepare(atlas_tex).handle
+        framebuffer = acquire_fbo_3d
+        white = prepare(Graphics::Drawing.white)
+        atlas_depth = depth_3d(atlas_target)
+        begin
+          framebuffer.attach(output)
+          framebuffer_target = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
+          framebuffer_target.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, atlas_depth, 0)
+          raise Graphics::BackendError.new("Incomplete 3D shadow atlas framebuffer") if CHECK_ERRORS && !framebuffer.complete?
+
+          faces.each_with_index do |face, slot|
+            col = slot % cols
+            row = slot // cols
+            vx = col * tile.width
+            vy = (rows - 1 - row) * tile.height
+            profile_3d_pass(face) do
+              draws = Graphics::DrawBatch3D.collect(resolve_draws_3d(face), @batch_pool, depth_only: true)
+              gpu_scope("shadow") do
+                paint_3d(face, draws, white, white, white, white, white, white, EMPTY_SHADOW_FIELDS, EMPTY_CASCADES, atlas_depth, framebuffer,
+                  false, subpass_timing: false, viewport: {vx, vy, tile.width, tile.height})
+              end
+            end
+          end
+          check_error
+          atlas_tex
+        ensure
+          @context.disable(LibGL::SCISSOR_TEST)
+          ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
+          release_fbo_3d(framebuffer)
+        end
+      end
     end
 
     private def render_scene_3d(frame : Graphics::Frame3D) : Graphics::Texture
@@ -35,51 +269,76 @@ module Garnet::OpenGL
     private def render_scene_3d_into(frame : Graphics::Frame3D, destination : Graphics::Texture?) : Graphics::Texture
       check
       render_scope do
-        shadow_image, bound, cascades = shadow_inputs_3d(frame)
-        shadow = prepare(shadow_image)
-        refl_probe = frame.active_reflection_probe
-        specular = prepare(frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
-        refl_probe_tex = prepare(refl_probe.try(&.environment) || Graphics::Drawing.white)
-        probe_texture = prepare(frame.probe_volume.try(&.atlas_texture) || Graphics::Drawing.white)
-        cluster_texture = prepare(frame.environment.extra_lights_texture || Graphics::Drawing.white)
-        grid = frame.cluster_grid
-        cluster_grid_tex = prepare(
-          (frame.environment.extra_light_count > 0 && grid && grid.light_count > 0) ? grid.atlas_texture : Graphics::Drawing.white
-        )
-        draws = Graphics::DrawBatch3D.collect(resolve_draws_3d(frame), @batch_pool)
-        target = frame.target
-        maximum = {@max_texture_size, @max_renderbuffer_size}.min
-        raise ArgumentError.new("3D render target exceeds device limit") if target.width > maximum || target.height > maximum
-        output = destination ? prepare(destination).handle : ::GL::Texture.new
-        framebuffer = ::GL::Framebuffer.new
-        samples = msaa_samples_3d(frame)
+        prev_shadow_busy = @shadow_atlas_busy_3d
         begin
-          allocate_color_texture(output, target.width, target.height, target.format) unless destination
-          if samples > 1
-            attach_msaa_3d(framebuffer, target, samples)
+          depth_only = frame.output.depth?
+          if depth_only
+            white = prepare(Graphics::Drawing.white)
+            shadow = white
+            specular = white
+            refl_probe_tex = white
+            probe_texture = white
+            cluster_texture = white
+            cluster_grid_tex = white
+            bound, cascades = EMPTY_SHADOW_FIELDS, EMPTY_CASCADES
           else
-            framebuffer.attach(output)
-            framebuffer_target = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
-            framebuffer_target.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth_3d(target), 0)
+            shadow_image, bound, cascades = shadow_inputs_3d(frame)
+            shadow = prepare(shadow_image)
+            refl_probe = frame.active_reflection_probe
+            specular = prepare(frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+            refl_probe_tex = prepare(refl_probe.try(&.environment) || Graphics::Drawing.white)
+            probe_texture = prepare(frame.probe_volume.try(&.atlas_texture) || Graphics::Drawing.white)
+            cluster_texture = prepare(frame.environment.extra_lights_texture || Graphics::Drawing.white)
+            grid = frame.cluster_grid
+            cluster_grid_tex = prepare(
+              (frame.environment.extra_light_count > 0 && grid && grid.light_count > 0) ? grid.atlas_texture : Graphics::Drawing.white
+            )
           end
-          raise Graphics::BackendError.new("Incomplete 3D graphics framebuffer") if CHECK_ERRORS && !framebuffer.complete?
-          pass_name = @__pass_hint || (frame.output.mask? ? "outline" : (frame.clip_plane ? "reflection" : "scene"))
-          time_gl_pass(pass_name) do
-            paint_3d(frame, draws, shadow, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex,
-              bound, cascades, depth_3d(target), framebuffer, samples > 1)
-            resolve_color_3d(target, framebuffer, output) if samples > 1
+          draws = Graphics::DrawBatch3D.collect(resolve_draws_3d(frame), @batch_pool, depth_only: depth_only)
+          target = frame.target
+          maximum = {@max_texture_size, @max_renderbuffer_size}.min
+          raise ArgumentError.new("3D render target exceeds device limit") if target.width > maximum || target.height > maximum
+          output = destination ? prepare(destination).handle : ::GL::Texture.new
+          framebuffer = acquire_fbo_3d
+          samples = msaa_samples_3d(frame)
+          begin
+            allocate_color_texture(output, target.width, target.height, target.format) unless destination
+            if samples > 1
+              attach_msaa_3d(framebuffer, target, samples)
+            else
+              framebuffer.attach(output)
+              framebuffer_target = ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER)
+              framebuffer_target.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth_3d(target), 0)
+            end
+            raise Graphics::BackendError.new("Incomplete 3D graphics framebuffer") if CHECK_ERRORS && !framebuffer.complete?
+            pass_name = Graphics::FrameProfiler.pass_name_for_3d(frame, @__pass_hint)
+            if pass_name == "scene"
+              paint_3d(frame, draws, shadow, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex,
+                bound, cascades, depth_3d(target), framebuffer, samples > 1, subpass_timing: true)
+              if samples > 1
+                gpu_scope("scene.resolve", count_fragments: false) { resolve_color_3d(target, framebuffer, output) }
+              end
+            else
+              gpu_scope(pass_name) do
+                paint_3d(frame, draws, shadow, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex,
+                  bound, cascades, depth_3d(target), framebuffer, samples > 1, subpass_timing: false)
+                resolve_color_3d(target, framebuffer, output) if samples > 1
+              end
+            end
+            check_error
+            return destination if destination
+            info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
+              alpha_mode: Graphics::AlphaMode::Premultiplied, format: target.format)
+            texture(track(output, info, bottom_up: true))
+          rescue error
+            output.delete unless destination
+            raise error
+          ensure
+            ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
+            release_fbo_3d(framebuffer)
           end
-          check_error
-          return destination if destination
-          info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
-            alpha_mode: Graphics::AlphaMode::Premultiplied, format: target.format)
-          texture(track(output, info, bottom_up: true))
-        rescue error
-          output.delete unless destination
-          raise error
         ensure
-          ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
-          framebuffer.delete
+          @shadow_atlas_busy_3d = prev_shadow_busy
         end
       end
     end
@@ -122,7 +381,7 @@ module Garnet::OpenGL
         raise error
       end
       # Bounded like the depth attachments when callers resize their targets.
-      if @msaa_3d.size >= 2
+      if @msaa_3d.size >= 6
         _, oldest = @msaa_3d.shift
         delete_renderbuffers_3d(oldest)
       end
@@ -154,7 +413,7 @@ module Garnet::OpenGL
     # multisampled framebuffer resolves it.
     private def blit_3d(target : Graphics::RenderTarget, scene_fbo : ::GL::Framebuffer, mask : UInt32,
                         & : ::GL::FramebufferTarget ->) : Nil
-      copy_fbo = ::GL::Framebuffer.new
+      copy_fbo = acquire_fbo_3d
       begin
         read_target = ::GL::FramebufferTarget.new(LibGL::READ_FRAMEBUFFER)
         draw_target = ::GL::FramebufferTarget.new(LibGL::DRAW_FRAMEBUFFER)
@@ -165,8 +424,10 @@ module Garnet::OpenGL
           mask, LibGL::NEAREST)
         check_error
       ensure
+        LibGL.framebuffer_texture_2d(LibGL::DRAW_FRAMEBUFFER, LibGL::COLOR_ATTACHMENT0, LibGL::TEXTURE_2D, 0_u32, 0)
+        LibGL.framebuffer_texture_2d(LibGL::DRAW_FRAMEBUFFER, LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, 0_u32, 0)
         ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).bind_framebuffer(scene_fbo)
-        copy_fbo.delete
+        release_fbo_3d(copy_fbo)
       end
     end
 
@@ -185,9 +446,9 @@ module Garnet::OpenGL
           depth.parameter(LibGL::TEXTURE_MAG_FILTER, LibGL::NEAREST.to_i32)
         end
         check_error
-        # Keep the shadow and color attachments across frames, with a bounded
-        # footprint when a caller resizes its render targets.
-        @depth_3d.shift[1].delete if @depth_3d.size == 2
+        # Keep the shadow, reflection, and color depth attachments across frames
+        # without thrashing when a scene renders multiple 3D target sizes.
+        @depth_3d.shift[1].delete if @depth_3d.size >= 8
         @depth_3d[extent] = depth
       rescue error
         depth.delete
@@ -200,17 +461,24 @@ module Garnet::OpenGL
     # holds multisampled renderbuffers and *depth* receives a resolve of the
     # opaque depth for the passes that read it.
     private def paint_3d(frame, draws, shadow_texture, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex,
-                         bound, cascades, depth, scene_fbo, multisampled = false)
+                         bound, cascades, depth, scene_fbo, multisampled = false, *, subpass_timing : Bool = false,
+                         viewport : Tuple(Int32, Int32, Int32, Int32)? = nil)
       vao = @vao_3d ||= ::GL::VertexArray.new
       @context.disable(0x8DB9_u32) unless profile.gles?
       @context.enable(LibGL::MULTISAMPLE) if multisampled && !profile.gles?
-      @context.disable(LibGL::SCISSOR_TEST)
+      if vp = viewport
+        @context.enable(LibGL::SCISSOR_TEST)
+        @context.scissor(vp[0], vp[1], vp[2], vp[3])
+        @context.viewport(vp[0], vp[1], vp[2], vp[3])
+      else
+        @context.disable(LibGL::SCISSOR_TEST)
+        @context.viewport(0, 0, frame.target.width, frame.target.height)
+      end
       @context.enable(LibGL::DEPTH_TEST)
       @context.depth_func(LibGL::LESS)
       @context.depth_mask(1_u8)
       @context.front_face(frame.flip_cull? ? LibGL::CW : LibGL::CCW)
       @context.cull_face(LibGL::BACK)
-      @context.viewport(0, 0, frame.target.width, frame.target.height)
       clear = frame.clear
       @context.clear_color(clear.red * clear.alpha, clear.green * clear.alpha, clear.blue * clear.alpha, clear.alpha)
       if profile.gles?
@@ -221,39 +489,93 @@ module Garnet::OpenGL
       @context.clear(LibGL::COLOR_BUFFER_BIT | LibGL::DEPTH_BUFFER_BIT)
       @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
       vao.bind
-      bind_frame_textures_3d(shadow_texture, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex)
-      environment = frame.environment.uniforms(frame.eye)
-      environment[87] = 1_f32 if specular.bottom_up?
-      edges = frame.edges if frame.output.color?
-      ssao = frame.ssao if frame.output.color?
-      needs_scene_depth = frame.output.color? && frame.debug_view.lit? && draws.any?(&.draw.material.reads_scene_depth?)
-      inv_vp = needs_scene_depth ? frame.inverse_view_projection : (frame.view_projection.inverse? || Garnet::Math::Mat4.identity)
-      shadow = frame.shadow
-      @uniforms_3d.frame(view_projection: frame.view_projection, environment: environment,
-        probe: frame.environment.diffuse_probe_uniforms, spots: frame.environment.spot_uniforms, bound_shadows: bound,
-        cascade_shadows: cascades, scene_env: frame.environment.scene_uniforms,
-        shadow_view: shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity,
-        shadow: StaticArray[shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32, frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32],
-        clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: shadow_texture.bottom_up?,
-        debug_view: frame.debug_view, previous_view_projection: frame.previous_view_projection,
-        probe_volume: frame.probe_volume, probe_bottom_up: probe_texture.bottom_up?,
-        extra_light_count: frame.environment.extra_light_count, extra_lights_bottom_up: cluster_texture.bottom_up?,
-        reflection_probe: frame.active_reflection_probe, reflection_probe_bottom_up: refl_probe_tex.bottom_up?,
-        cluster_grid: frame.cluster_grid, cluster_grid_bottom_up: cluster_grid_tex.bottom_up?)
-      stage_uniforms_3d(frame, draws)
+      depth_only = frame.output.depth?
+      if depth_only
+        @context.active_texture(LibGL::TEXTURE0)
+        shadow_texture.handle.bind(::GL::Texture::Target::Texture2D)
+        @context.bind_sampler(0_u32, map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest)))
+        edges = nil
+        ssao = nil
+        needs_scene_depth = false
+        @uniforms_3d.frame(view_projection: frame.view_projection, environment: EMPTY_ENV_3D,
+          probe: EMPTY_PROBE_3D, spots: EMPTY_SPOTS_3D, bound_shadows: bound,
+          cascade_shadows: cascades, scene_env: EMPTY_SCENE_ENV_3D,
+          shadow_view: Garnet::Math::Mat4.identity,
+          shadow: StaticArray[0_f32, 0_f32, frame.output.value.to_f32, 0_f32],
+          clip_plane: frame.clip_plane_uniform, inverse_view_projection: Garnet::Math::Mat4.identity, shadow_bottom_up: false,
+          debug_view: frame.debug_view)
+      else
+        bind_frame_textures_3d(shadow_texture, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex)
+        environment = frame.environment.uniforms(frame.eye)
+        environment[87] = 1_f32 if specular.bottom_up?
+        edges = frame.edges if frame.output.color?
+        ssao = frame.ssao if frame.output.color?
+        needs_scene_depth = frame.output.color? && frame.debug_view.lit? && draws.any?(&.draw.material.reads_scene_depth?)
+        inv_vp = needs_scene_depth ? frame.inverse_view_projection : (frame.view_projection.inverse? || Garnet::Math::Mat4.identity)
+        shadow = frame.shadow
+        @uniforms_3d.frame(view_projection: frame.view_projection, environment: environment,
+          probe: frame.environment.diffuse_probe_uniforms, spots: frame.environment.spot_uniforms, bound_shadows: bound,
+          cascade_shadows: cascades, scene_env: frame.environment.scene_uniforms,
+          shadow_view: shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity,
+          shadow: StaticArray[shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32, frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32],
+          clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: shadow_texture.bottom_up?,
+          debug_view: frame.debug_view, previous_view_projection: frame.previous_view_projection,
+          probe_volume: frame.probe_volume, probe_bottom_up: probe_texture.bottom_up?,
+          extra_light_count: frame.environment.extra_light_count, extra_lights_bottom_up: cluster_texture.bottom_up?,
+          reflection_probe: frame.active_reflection_probe, reflection_probe_bottom_up: refl_probe_tex.bottom_up?,
+          cluster_grid: frame.cluster_grid, cluster_grid_bottom_up: cluster_grid_tex.bottom_up?)
+      end
+      stage_uniforms_3d(frame, draws, depth_only)
       current = nil
       reset_draw_state_3d
       begin_debug_view_3d(frame.debug_view)
       custom_programs = frame.output.color? && frame.debug_view.lit?
-      first, last = (edges || ssao || needs_scene_depth) ? Graphics::DrawBatch3D.edge_phases(draws) : {draws, [] of Graphics::DrawBatch3D}
+      first, last = if edges || ssao || needs_scene_depth
+                      @phase_first_3d.clear
+                      @phase_last_3d.clear
+                      draws.each_with_index do |batch, batch_idx|
+                        if !batch.draw.material.alpha.translucent? && !batch.draw.material.outline?
+                          @phase_first_3d << {batch, batch_idx}
+                        else
+                          @phase_last_3d << {batch, batch_idx}
+                        end
+                      end
+                      {@phase_first_3d, @phase_last_3d}
+                    else
+                      @phase_first_3d.clear
+                      draws.each_with_index { |batch, batch_idx| @phase_first_3d << {batch, batch_idx} }
+                      {@phase_first_3d, EMPTY_PHASE_3D}
+                    end
       {first, last}.each_with_index do |phase, index|
         if index == 1
           next unless edges || ssao || needs_scene_depth
-          resolve_depth_3d(frame.target, scene_fbo, depth) if multisampled && (ssao || edges)
-          paint_ssao_3d(frame, ssao, depth, scene_fbo, !multisampled) if ssao
-          paint_edges_3d(frame, edges, depth, !multisampled) if edges
+          if multisampled && (ssao || edges)
+            if subpass_timing
+              gpu_scope("scene.depth_resolve", count_fragments: false) { resolve_depth_3d(frame.target, scene_fbo, depth) }
+            else
+              resolve_depth_3d(frame.target, scene_fbo, depth)
+            end
+          end
+          if ssao
+            if subpass_timing
+              gpu_scope("ssao") { paint_ssao_3d(frame, ssao, depth, scene_fbo, !multisampled) }
+            else
+              paint_ssao_3d(frame, ssao, depth, scene_fbo, !multisampled)
+            end
+          end
+          if edges
+            if subpass_timing
+              gpu_scope("edges") { paint_edges_3d(frame, edges, depth, !multisampled) }
+            else
+              paint_edges_3d(frame, edges, depth, !multisampled)
+            end
+          end
           if needs_scene_depth
-            sd_tex = snapshot_scene_depth_3d(frame.target, scene_fbo)
+            sd_tex = if subpass_timing
+                       gpu_scope("scene.depth_copy", count_fragments: false) { snapshot_scene_depth_3d(frame.target, scene_fbo) }
+                     else
+                       snapshot_scene_depth_3d(frame.target, scene_fbo)
+                     end
             unit = Graphics::Shaders::Mesh3D::BINDINGS["sceneDepthImage"].to_u32
             @context.active_texture(LibGL::TEXTURE0 + unit)
             sd_tex.bind(::GL::Texture::Target::Texture2D)
@@ -265,15 +587,32 @@ module Garnet::OpenGL
           vao.bind
           current = nil
         end
-        phase.each do |batch|
-          program = program_3d(custom_programs ? batch.draw.material.program : nil,
-            vertex: custom_programs ? batch.draw.material.vertex : nil)
-          unless program.same?(current)
-            program.use
-            current = program
-            reset_draw_state_3d
+        next if phase.empty?
+        if subpass_timing
+          scope_name = index == 0 ? "scene.opaque" : "scene.translucent"
+          gpu_scope(scope_name) do
+            phase.each do |(batch, batch_idx)|
+              program = program_3d(custom_programs ? batch.draw.material.program : nil,
+                vertex: custom_programs ? batch.draw.material.vertex : nil)
+              unless program.same?(current)
+                program.use
+                current = program
+                reset_draw_state_3d
+              end
+              draw_3d(program, vao, batch, batch_idx, depth_only)
+            end
           end
-          draw_3d(program, vao, batch)
+        else
+          phase.each do |(batch, batch_idx)|
+            program = program_3d(custom_programs ? batch.draw.material.program : nil,
+              vertex: custom_programs ? batch.draw.material.vertex : nil)
+            unless program.same?(current)
+              program.use
+              current = program
+              reset_draw_state_3d
+            end
+            draw_3d(program, vao, batch, batch_idx, depth_only)
+          end
         end
       end
     ensure
@@ -349,10 +688,18 @@ module Garnet::OpenGL
       @context.bind_sampler(unit, sampler)
     end
 
+    EMPTY_ENV_3D       = Array(Float32).new(92, 0_f32)
+    EMPTY_PROBE_3D     = Array(Float32).new(24, 0_f32)
+    EMPTY_SPOTS_3D     = Array(Float32).new(32, 0_f32)
+    EMPTY_SCENE_ENV_3D = Array(Float32).new(8, 0_f32)
+    ZERO_MAP_FLAGS     = StaticArray[0_f32, 0_f32, 0_f32, 0_f32]
+    ZERO_VEC4_3D       = StaticArray[0_f32, 0_f32, 0_f32, 0_f32]
+    ZERO_PAD_3D        = Bytes.new(256, 0_u8)
+
     # Packs every batch's Draw3D block (and material parameters) into one
     # uniform buffer with a single upload, recording each batch's offsets.
     # Rewriting one block between draws would stall the driver on every draw.
-    private def stage_uniforms_3d(frame, draws) : Nil
+    private def stage_uniforms_3d(frame, draws, depth_only : Bool = false) : Nil
       @uniform_offsets_3d.clear
       staged = @uniform_bytes_3d
       staged.clear
@@ -361,24 +708,28 @@ module Garnet::OpenGL
         draw = batch.draw
         material = draw.material
         mesh = draw.mesh
-        resolved = prepare(material.texture || Graphics::Drawing.white)
-        flags = StaticArray(Float32, 4).new do |index|
-          material.physical_maps[index].try { |map| prepare(map.texture).bottom_up? ? -1_f32 : 1_f32 } || 0_f32
-        end
-        bytes = @uniforms_3d.draw(batch, uvs: !mesh.uvs.nil?, uv_sets: mesh.uv_set_count, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
-          premultiplied: resolved.info.alpha_mode.premultiplied?, base_bottom_up: resolved.bottom_up?, map_flags: flags,
-          outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
-          scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, 1_f32],
-          lightmap_bottom_up: material.lightmap.try { |lightmap| prepare(lightmap.texture).bottom_up? } || false,
-          tangents: !mesh.tangents.nil?)
+        bytes = if depth_only
+                  stage_depth_uniform_bytes_3d(batch, mesh, material)
+                else
+                  resolved = prepare(material.texture || Graphics::Drawing.white)
+                  flags = StaticArray(Float32, 4).new do |index|
+                    material.physical_maps[index].try { |map| prepare(map.texture).bottom_up? ? -1_f32 : 1_f32 } || 0_f32
+                  end
+                  @uniforms_3d.draw(batch, uvs: !mesh.uvs.nil?, uv_sets: mesh.uv_set_count, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
+                    premultiplied: resolved.info.alpha_mode.premultiplied?, base_bottom_up: resolved.bottom_up?, map_flags: flags,
+                    outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
+                    scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, 1_f32],
+                    lightmap_bottom_up: material.lightmap.try { |lightmap| prepare(lightmap.texture).bottom_up? } || false,
+                    tangents: !mesh.tangents.nil?)
+                end
         offset = align_uniforms_3d(staged)
         staged.write(bytes)
-        parameter_offset = if frame.output.color? && (material.program || material.vertex) && (values = material.parameters)
+        parameter_offset = if !depth_only && frame.output.color? && (material.program || material.vertex) && (values = material.parameters)
                              at = align_uniforms_3d(staged)
                              values.with_bytes { |parameters| staged.write(parameters) }
                              at
                            end
-        @uniform_offsets_3d[batch] = {offset, parameter_offset}
+        @uniform_offsets_3d << {offset, parameter_offset}
       end
       return if staged.pos == 0
       buffer = @uniform_buffer_3d ||= ::GL::Buffer.new
@@ -389,12 +740,32 @@ module Garnet::OpenGL
       uniform.buffer_data(LibGL::IntPtr.new(bytes.size), bytes.to_unsafe.as(Void*), LibGL::STREAM_DRAW)
     end
 
+    private def stage_depth_uniform_bytes_3d(batch, mesh, material) : Bytes
+      if material.alpha.cutout?
+        resolved = prepare(material.texture || Graphics::Drawing.white)
+        @uniforms_3d.draw(batch, uvs: !mesh.uvs.nil?, uv_sets: mesh.uv_set_count, normals: false, colors: !mesh.colors.nil?,
+          premultiplied: resolved.info.alpha_mode.premultiplied?, base_bottom_up: resolved.bottom_up?, map_flags: ZERO_MAP_FLAGS,
+          outline: ZERO_VEC4_3D, scene_depth_params: ZERO_VEC4_3D, lightmap_bottom_up: false)
+      else
+        @uniforms_3d.draw(batch, uvs: false, uv_sets: 0, normals: false, colors: false,
+          premultiplied: false, base_bottom_up: false, map_flags: ZERO_MAP_FLAGS,
+          outline: ZERO_VEC4_3D, scene_depth_params: ZERO_VEC4_3D, lightmap_bottom_up: false)
+      end
+    end
+
     private def align_uniforms_3d(io : IO::Memory) : Int32
       alignment = @uniform_alignment_3d
       if alignment == 0
         alignment = @uniform_alignment_3d = {@context.integer(LibGL::UNIFORM_BUFFER_OFFSET_ALIGNMENT), 16}.max
       end
-      ((alignment - io.pos % alignment) % alignment).times { io.write_byte(0_u8) }
+      pad = (alignment - io.pos % alignment) % alignment
+      if pad > 0
+        if pad <= ZERO_PAD_3D.size
+          io.write(ZERO_PAD_3D[0, pad])
+        else
+          pad.times { io.write_byte(0_u8) }
+        end
+      end
       io.pos.to_i32
     end
 
@@ -402,6 +773,8 @@ module Garnet::OpenGL
     # changed: geometry bindings, material textures, blend and cull state.
     @state_mesh : Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)? = nil
     @state_index_offset = 0
+    @state_index_buffer : UInt32 = 0_u32
+    @state_attrib_mask : UInt16 = 0xFFFF_u16
     @state_material : Graphics::Material3D? = nil
     @state_blend : Tuple(Graphics::Alpha3D, Bool)? = nil
     @state_cull : Bool? = nil
@@ -409,12 +782,22 @@ module Garnet::OpenGL
     private def reset_draw_state_3d : Nil
       @state_mesh = nil
       @state_index_offset = 0
+      @state_index_buffer = 0_u32
+      @state_attrib_mask = 0xFFFF_u16
       @state_material = nil
       @state_blend = nil
       @state_cull = nil
     end
 
-    private def draw_3d(program, vao, batch) : Nil
+    private def disable_attribute_3d(location : UInt32) : Nil
+      bit = 1_u16 << location
+      if (@state_attrib_mask & bit) != 0
+        @context.disable_vertex_attrib_array(location)
+        @state_attrib_mask &= ~bit
+      end
+    end
+
+    private def draw_3d(program, vao, batch, batch_idx : Int32, depth_only : Bool = false) : Nil
       draw = batch.draw
       mesh, material = draw.mesh, draw.material
       blend_state = {material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque, material.depth_write?}
@@ -440,29 +823,8 @@ module Garnet::OpenGL
         cull ? @context.enable(LibGL::CULL_FACE) : @context.disable(LibGL::CULL_FACE)
         @state_cull = cull
       end
-      skin = draw.skin
-      key = {Graphics.cache_key(mesh.positions), mesh.uvs.try { |v| Graphics.cache_key(v) } || 0_u64,
-             mesh.normals.try { |v| Graphics.cache_key(v) } || 0_u64, mesh.colors.try { |v| Graphics.cache_key(v) } || 0_u64,
-             Graphics.cache_key(mesh.indices), skin.try { |v| Graphics.cache_key(v.binding) } || 0_u64,
-             uv_set_key_3d(mesh, 1), uv_set_key_3d(mesh, 2), uv_set_key_3d(mesh, 3),
-             mesh.tangents.try { |v| Graphics.cache_key(v) } || 0_u64}
-      unless @state_mesh == key
-        pos_slice = upload(mesh.positions, @floats)
-        vao.attribute_buffer(0_u32, pos_slice.buffer, 3, LibGL::FLOAT, offset: pos_slice.offset)
-        bind_attribute_3d(vao, 1_u32, mesh.uvs, 2)
-        bind_attribute_3d(vao, 2_u32, mesh.normals, 3)
-        bind_attribute_3d(vao, 3_u32, skin.try(&.binding.joints), 4)
-        bind_attribute_3d(vao, 4_u32, skin.try(&.binding.weights), 4)
-        bind_attribute_3d(vao, 5_u32, mesh.colors, 4)
-        # UV sets 1-3 sit at locations 6-8; tangent sits at location 9.
-        3.times { |index| bind_attribute_3d(vao, 6_u32 + index, mesh.uv_set(index + 1), 2) }
-        bind_attribute_3d(vao, 9_u32, mesh.tangents, 4)
-        idx_slice = upload(mesh.indices, @indices)
-        vao.index_buffer = idx_slice.buffer
-        @state_index_offset = idx_slice.offset
-        @state_mesh = key
-      end
-      offset, parameter_offset = @uniform_offsets_3d[batch]
+      bind_mesh_3d(vao, draw, mesh, material, depth_only)
+      offset, parameter_offset = @uniform_offsets_3d.unsafe_fetch(batch_idx)
       uniform = ::GL::Buffer::Target::Uniform
       buffer = @uniform_buffer_3d || raise Graphics::BackendError.new("3D uniforms were not staged")
       uniform.bind_buffer_range(DRAW_BINDING_3D, buffer, LibGL::IntPtr.new(offset), LibGL::IntPtr.new(Graphics::Shaders::Mesh3D::Draw3D::SIZE))
@@ -474,17 +836,68 @@ module Garnet::OpenGL
       morph_tex.handle.bind(::GL::Texture::Target::Texture2D)
       @context.bind_sampler(MORPH_TARGETS_UNIT_3D, map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest)))
       @context.active_texture(LibGL::TEXTURE0)
-      unless @state_material == material
-        resolved = prepare(material.texture || Graphics::Drawing.white)
-        @context.active_texture(LibGL::TEXTURE0)
-        resolved.handle.bind(::GL::Texture::Target::Texture2D)
-        # A sampler object avoids rewriting texture parameters, which forces
-        # drivers to revalidate the texture on every draw.
-        @context.bind_sampler(0_u32, map_sampler_3d(material.sampler.for_levels(resolved.levels)))
-        bind_physical_maps(material)
-        @state_material = material
-      end
+      bind_material_3d(material, depth_only)
       @context.draw_elements_instanced(LibGL::TRIANGLES, mesh.indices.size, LibGL::UNSIGNED_INT, Pointer(Void).new(@state_index_offset.to_u64), batch.size)
+    end
+
+    private def bind_mesh_3d(vao, draw, mesh, material, depth_only : Bool) : Nil
+      skin = draw.skin
+      if depth_only && !material.alpha.cutout?
+        key = {Graphics.cache_key(mesh.positions), 0_u64, 0_u64, 0_u64,
+               Graphics.cache_key(mesh.indices), skin.try { |v| Graphics.cache_key(v.binding) } || 0_u64,
+               0_u64, 0_u64, 0_u64, 0_u64}
+        return if @state_mesh == key
+        pos_slice = upload(mesh.positions, @floats)
+        vao.attribute_buffer(0_u32, pos_slice.buffer, 3, LibGL::FLOAT, offset: pos_slice.offset)
+        @state_attrib_mask |= 1_u16
+        disable_attribute_3d(1_u32)
+        disable_attribute_3d(2_u32)
+        bind_attribute_3d(vao, 3_u32, skin.try(&.binding.joints), 4)
+        bind_attribute_3d(vao, 4_u32, skin.try(&.binding.weights), 4)
+        disable_attribute_3d(5_u32)
+        3.times { |index| disable_attribute_3d(6_u32 + index) }
+        disable_attribute_3d(9_u32)
+      else
+        key = {Graphics.cache_key(mesh.positions), mesh.uvs.try { |v| Graphics.cache_key(v) } || 0_u64,
+               depth_only ? 0_u64 : (mesh.normals.try { |v| Graphics.cache_key(v) } || 0_u64),
+               mesh.colors.try { |v| Graphics.cache_key(v) } || 0_u64,
+               Graphics.cache_key(mesh.indices), skin.try { |v| Graphics.cache_key(v.binding) } || 0_u64,
+               uv_set_key_3d(mesh, 1), uv_set_key_3d(mesh, 2), uv_set_key_3d(mesh, 3),
+               depth_only ? 0_u64 : (mesh.tangents.try { |v| Graphics.cache_key(v) } || 0_u64)}
+        return if @state_mesh == key
+        pos_slice = upload(mesh.positions, @floats)
+        vao.attribute_buffer(0_u32, pos_slice.buffer, 3, LibGL::FLOAT, offset: pos_slice.offset)
+        @state_attrib_mask |= 1_u16
+        bind_attribute_3d(vao, 1_u32, mesh.uvs, 2)
+        bind_attribute_3d(vao, 2_u32, depth_only ? nil : mesh.normals, 3)
+        bind_attribute_3d(vao, 3_u32, skin.try(&.binding.joints), 4)
+        bind_attribute_3d(vao, 4_u32, skin.try(&.binding.weights), 4)
+        bind_attribute_3d(vao, 5_u32, mesh.colors, 4)
+        # UV sets 1-3 sit at locations 6-8; tangent sits at location 9.
+        3.times { |index| bind_attribute_3d(vao, 6_u32 + index, mesh.uv_set(index + 1), 2) }
+        bind_attribute_3d(vao, 9_u32, depth_only ? nil : mesh.tangents, 4)
+      end
+      idx_slice = upload(mesh.indices, @indices)
+      idx_id = idx_slice.buffer.to_unsafe
+      if idx_id != @state_index_buffer
+        vao.index_buffer = idx_slice.buffer
+        @state_index_buffer = idx_id
+      end
+      @state_index_offset = idx_slice.offset
+      @state_mesh = key
+    end
+
+    private def bind_material_3d(material, depth_only : Bool) : Nil
+      return if depth_only && !material.alpha.cutout?
+      return if @state_material == material
+      resolved = prepare(material.texture || Graphics::Drawing.white)
+      @context.active_texture(LibGL::TEXTURE0)
+      resolved.handle.bind(::GL::Texture::Target::Texture2D)
+      # A sampler object avoids rewriting texture parameters, which forces
+      # drivers to revalidate the texture on every draw.
+      @context.bind_sampler(0_u32, map_sampler_3d(material.sampler.for_levels(resolved.levels)))
+      bind_physical_maps(material) unless depth_only
+      @state_material = material
     end
 
     DRAW_BINDING_3D       = Graphics::Shaders::Mesh3D::BINDINGS["draw"].to_u32
@@ -539,8 +952,9 @@ module Garnet::OpenGL
       if stream
         slice = upload(stream, @floats)
         vao.attribute_buffer(location, slice.buffer, count, LibGL::FLOAT, offset: slice.offset)
+        @state_attrib_mask |= (1_u16 << location)
       else
-        @context.disable_vertex_attrib_array(location)
+        disable_attribute_3d(location)
       end
     end
 
@@ -610,7 +1024,7 @@ module Garnet::OpenGL
           depth.parameter(LibGL::TEXTURE_MAG_FILTER, LibGL::NEAREST.to_i32)
         end
         check_error
-        @scene_depth_3d.shift[1].delete if @scene_depth_3d.size >= 2
+        @scene_depth_3d.shift[1].delete if @scene_depth_3d.size >= 8
         @scene_depth_3d[extent] = depth
       rescue error
         depth.delete
@@ -666,7 +1080,7 @@ module Garnet::OpenGL
       raw_program = @ssao_program_3d ||= screen_program_3d(SsaoShaders::SSAO_VERTEX, SsaoShaders::SSAO_FRAGMENT, SsaoShaders::BINDINGS)
       blur_program = @ssao_blur_program_3d ||= screen_program_3d(SsaoShaders::SSAO_VERTEX, SsaoShaders::SSAO_BLUR_FRAGMENT, SsaoShaders::BINDINGS)
       ao_tex = ssao_texture_3d(frame.target)
-      ao_fbo = ::GL::Framebuffer.new
+      ao_fbo = acquire_fbo_2d
       upload_screen_uniforms_3d(ssao.uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, 1_f32).bytes,
         SsaoShaders::BINDINGS["ssao"])
       begin
@@ -690,7 +1104,7 @@ module Garnet::OpenGL
         bind_screen_texture_3d(SsaoShaders::BINDINGS["aoImage"], ao_tex)
         @context.draw_arrays(LibGL::TRIANGLES, 0, 3)
       ensure
-        ao_fbo.delete
+        release_fbo_2d(ao_fbo)
         framebuffer.bind_framebuffer(scene_fbo)
         unbind_screen_textures_3d(SsaoShaders::BINDINGS)
         framebuffer.framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0) if attached
@@ -794,6 +1208,9 @@ module Garnet::OpenGL
       @material_programs_3d.clear
       @map_samplers_3d.each_value(&.delete)
       @map_samplers_3d.clear
+      @fbo_3d_pool.each(&.delete)
+      @fbo_3d_pool.clear
+      clear_shadow_atlas_cache_3d
     end
   end
 end

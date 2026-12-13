@@ -287,7 +287,7 @@ module Garnet::OpenGL
             bind_compute_resource(entry.binding.to_u32, entry.resource, temp_ubos)
           end
           @context.dispatch_compute(pass.groups_x.to_u32, pass.groups_y.to_u32, pass.groups_z.to_u32)
-          @context.memory_barrier(LibGL::SHADER_STORAGE_BARRIER_BIT)
+          @context.memory_barrier(LibGL::SHADER_STORAGE_BARRIER_BIT | LibGL::SHADER_IMAGE_ACCESS_BARRIER_BIT | LibGL::TEXTURE_FETCH_BARRIER_BIT)
           check_error
         ensure
           LibGL.use_program(0_u32)
@@ -817,42 +817,33 @@ module Garnet::OpenGL
     def present(draws : Enumerable(Graphics::Draw), width : Int32, height : Int32)
       check
       return if width <= 0 || height <= 0
-      profiler = @__frame_profiler
       pass_hint = @__pass_hint
-      recording = !pass_hint.nil? && !profiler.nil? && profiler.recording?
-      pass_started = recording ? Time.instant : nil
-      pass_alloc_start = recording ? profiler.not_nil!.push_pass_alloc : 0_i64
-      pass_alloc_popped = false
-      begin
-        # Explicit releases wait a whole present, then `glFinish` before deletion.
-        release_cycle do
-          render_scope do
-            ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
-            # Enable conversion on sRGB-capable default framebuffers.
-            @context.enable(0x8DB9_u32) unless profile.gles? # GL_FRAMEBUFFER_SRGB (missing in old bindings)
-            if pass_hint
-              gpu_scope(pass_hint, count_fragments: false) { paint(draws, width, height, screen: true) }
-            else
-              paint(draws, width, height, screen: true)
-            end
-            check_error
-          end
+      if pass_hint && @__frame_profiler.try(&.recording?)
+        profile_2d_pass(pass_hint, Graphics::RenderTarget.new(width, height), draws) do
+          paint_screen(draws, width, height, pass_hint)
         end
-        if recording
-          draw_count, instances, triangles = Graphics::FrameProfiler.stats_for_2d(draws)
-          alloc_self = profiler.not_nil!.pop_pass_alloc(pass_alloc_start)
-          pass_alloc_popped = true
-          elapsed_ms = (Time.instant - pass_started.not_nil!).total_milliseconds
-          profiler.not_nil!.record_pass(Graphics::RenderPassDump.new(pass_hint.not_nil!, width, height, 1,
-            "rgba8", draw_count, instances, triangles, elapsed_ms, allocated_bytes: alloc_self))
-        end
-      ensure
-        if recording && !pass_alloc_popped
-          profiler.not_nil!.pop_pass_alloc(pass_alloc_start)
-        end
+      else
+        paint_screen(draws, width, height, pass_hint)
       end
       advance_deferred_slab_frees
       auto_collect
+    end
+
+    private def paint_screen(draws, width, height, pass_hint) : Nil
+      # Explicit releases wait a whole present, then `glFinish` before deletion.
+      release_cycle do
+        render_scope do
+          ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
+          # Enable conversion on sRGB-capable default framebuffers.
+          @context.enable(0x8DB9_u32) unless profile.gles? # GL_FRAMEBUFFER_SRGB (missing in old bindings)
+          if pass_hint
+            gpu_scope(pass_hint, count_fragments: false) { paint(draws, width, height, screen: true) }
+          else
+            paint(draws, width, height, screen: true)
+          end
+          check_error
+        end
+      end
     end
 
     # Non-blocking periodic cache sweep used by `auto_collect`: deletes dead GL
@@ -1459,6 +1450,10 @@ module Garnet::OpenGL
 
     private def prepare_source(source : Graphics::NativeTextureSource, resource) : NativeTexture
       raise Graphics::IncompatibleDevice.new("No native texture import path for this source")
+    end
+
+    private def prepare_source(source : Graphics::StorageImageSource, resource) : NativeTexture
+      NativeTexture.new(@device, prepare_storage_image(source.image), resource.info)
     end
 
     # Allocates (once, cached like decoded textures) and refreshes the GPU

@@ -113,7 +113,7 @@ module Garnet::OpenGL
       atlas_w = cols * tile.width
       atlas_h = rows * tile.height
       maximum = {@max_texture_size, @max_renderbuffer_size}.min
-      return nil if atlas_w > maximum || atlas_h > maximum
+      return if atlas_w > maximum || atlas_h > maximum
 
       render_scope do
         atlas_target = Graphics::RenderTarget.new(atlas_w, atlas_h)
@@ -140,10 +140,10 @@ module Garnet::OpenGL
             ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).framebuffer_texture2_d(LibGL::DEPTH_ATTACHMENT, LibGL::TEXTURE_2D, depth, 0)
             raise Graphics::BackendError.new("Incomplete 3D shadow atlas framebuffer") if CHECK_ERRORS && !fbo.complete?
             ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).unbind
-            @shadow_atlas_cache_3d = {atlas_w, atlas_h, atlas_tex, fbo, depth}
-            cached = @shadow_atlas_cache_3d
+            cached = {atlas_w, atlas_h, atlas_tex, fbo, depth}
+            @shadow_atlas_cache_3d = cached
           end
-          _, _, atlas_tex, framebuffer, atlas_depth = cached.not_nil!
+          _, _, atlas_tex, framebuffer, atlas_depth = cached
         else
           atlas_tex = transient_targets.acquire(atlas_target) do
             tex = ::GL::Texture.new
@@ -165,14 +165,14 @@ module Garnet::OpenGL
         begin
           gpu_scope("shadow") do
             slot = 0
-            shadow.each_face_projection do |vp|
+            shadow.each_face_projection do |projection|
               col = slot % cols
               row = slot // cols
               vx = col * tile.width
               vy = (rows - 1 - row) * tile.height
-              shadow.filter_casters_into(vp, @shadow_draws_3d)
+              shadow.filter_casters_into(projection, @shadow_draws_3d)
               if use_cache
-                slot_key = {vp, @shadow_draws_3d.size, shadow_casters_hash_3d(@shadow_draws_3d)}
+                slot_key = {projection, @shadow_draws_3d.size, shadow_casters_hash_3d(@shadow_draws_3d)}
                 if slot < @shadow_slot_keys_3d.size && @shadow_slot_keys_3d[slot] == slot_key
                   slot += 1
                   next
@@ -190,7 +190,7 @@ module Garnet::OpenGL
                 ::GL::FramebufferTarget.new(LibGL::FRAMEBUFFER).bind_framebuffer(framebuffer)
                 fbo_bound = true
               end
-              face = Graphics::Frame3D.adopt(@shadow_draws_3d, vp, tile, Garnet::Color::WHITE, output: Graphics::Output3D::Depth)
+              face = Graphics::Frame3D.adopt(@shadow_draws_3d, projection, tile, Garnet::Color::WHITE, output: Graphics::Output3D::Depth)
               profile_3d_pass(face) do
                 draws = Graphics::DrawBatch3D.collect(resolve_draws_3d(face), @batch_pool, depth_only: true)
                 paint_3d(face, draws, white, white, white, white, white, white, EMPTY_SHADOW_FIELDS, EMPTY_CASCADES, atlas_depth, framebuffer,
@@ -217,7 +217,7 @@ module Garnet::OpenGL
       atlas_w = cols * tile.width
       atlas_h = rows * tile.height
       maximum = {@max_texture_size, @max_renderbuffer_size}.min
-      return nil if atlas_w > maximum || atlas_h > maximum
+      return if atlas_w > maximum || atlas_h > maximum
 
       render_scope do
         atlas_target = Graphics::RenderTarget.new(atlas_w, atlas_h)
@@ -773,7 +773,6 @@ module Garnet::OpenGL
     # changed: geometry bindings, material textures, blend and cull state.
     @state_mesh : Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)? = nil
     @state_index_offset = 0
-    @state_index_buffer : UInt32 = 0_u32
     @state_attrib_mask : UInt16 = 0xFFFF_u16
     @state_material : Graphics::Material3D? = nil
     @state_blend : Tuple(Graphics::Alpha3D, Bool)? = nil
@@ -782,7 +781,6 @@ module Garnet::OpenGL
     private def reset_draw_state_3d : Nil
       @state_mesh = nil
       @state_index_offset = 0
-      @state_index_buffer = 0_u32
       @state_attrib_mask = 0xFFFF_u16
       @state_material = nil
       @state_blend = nil
@@ -878,11 +876,10 @@ module Garnet::OpenGL
         bind_attribute_3d(vao, 9_u32, depth_only ? nil : mesh.tangents, 4)
       end
       idx_slice = upload(mesh.indices, @indices)
-      idx_id = idx_slice.buffer.to_unsafe
-      if idx_id != @state_index_buffer
-        vao.index_buffer = idx_slice.buffer
-        @state_index_buffer = idx_id
-      end
+      # Upload unbinds the element buffer from the current VAO, even when
+      # the new slice shares the previous mesh's slab. Reattach it on each
+      # mesh change. Repeated draws of the same mesh still return above.
+      vao.index_buffer = idx_slice.buffer
       @state_index_offset = idx_slice.offset
       @state_mesh = key
     end

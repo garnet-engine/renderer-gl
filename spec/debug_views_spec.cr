@@ -44,6 +44,26 @@ private def covered(image : DV::Image) : Int32
 end
 
 describe "OpenGL debug views" do
+  it "keeps the element buffer bound when another mesh streams into the same slab" do
+    Garnet::Platform::GLFWHost.open(32, 32, "Streamed neighbors", visible: false) do |_host|
+      renderer = Garnet::OpenGL::Renderer.new
+      begin
+        left = DV::Draw3D.new(up_plane(-1_f32, 0_f32), Garnet::Math::Mat4.identity, Garnet::Color.new(1_f32, 0_f32, 0_f32, 1_f32))
+        right = DV::Draw3D.new(up_plane(0_f32, 1_f32), Garnet::Math::Mat4.identity, Garnet::Color.new(0_f32, 1_f32, 0_f32, 1_f32))
+        render_view(renderer, [left], :albedo)
+        # The first frame adds a new index stream beside a resident one.
+        # The next frame should reuse both slices without uploading.
+        2.times do
+          image = render_view(renderer, [left, right], :albedo)
+          rgba(image, 8, 16).should eq([255, 0, 0, 255])
+          rgba(image, 24, 16).should eq([0, 255, 0, 255])
+        end
+      ensure
+        renderer.close
+      end
+    end
+  end
+
   it "renders every debug view of a lit scene" do
     Garnet::Platform::GLFWHost.open(32, 32, "Debug views", visible: false) do |_host|
       renderer = Garnet::OpenGL::Renderer.new

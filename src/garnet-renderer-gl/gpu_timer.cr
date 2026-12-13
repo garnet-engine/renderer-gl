@@ -196,7 +196,7 @@ module Garnet::OpenGL
       last = entries.last
       avail = 0
       pool[last.slot_index].time.get_objectiv(::GL::Enums::QueryObjectParameterName::QUERY_RESULT_AVAILABLE, pointerof(avail))
-      return nil if avail == 0
+      return if avail == 0
 
       calibrate_timestamps if @timestamp_supported == true
       result = Array(Graphics::GPUPassTiming).new(entries.size)

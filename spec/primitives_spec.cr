@@ -280,7 +280,14 @@ describe "dynamic textures and presented frames" do
         pixel(renderer, texture, 0, 1).should eq([0, 255, 0, 255])
         expect_raises(ArgumentError) { renderer.update_texture(texture, Bytes.new(4), x: 2, width: 1, height: 1) }
         w, h = host.framebuffer_size
-        renderer.present(texture, w, h)
+        renderer.frame_profiler.enabled = true
+        renderer.profile_frame do
+          renderer.with_pass_hint("display") { renderer.present(texture, w, h) }
+        end
+        dump = renderer.frame_profiler.latest.should_not be_nil
+        dump.passes.map(&.name).should eq(["display"])
+        pass = dump.passes.first
+        {pass.width, pass.height, pass.format, pass.draws}.should eq({w, h, "rgba8", 1})
         frame = renderer.capture_frame(w, h)
         frame.pixels[(h // 4 * frame.row_stride + w // 4 * 4)].should be > 180
         frame.pixels[(h * 3 // 4 * frame.row_stride + w // 4 * 4 + 1)].should be > 180

@@ -19,6 +19,24 @@ def pixel(renderer : Garnet::OpenGL::Renderer, texture : G::Texture, x : Int32, 
 end
 
 describe "standalone OpenGL primitives" do
+  it "shares a storage image across texture views only on targets with native image bindings" do
+    Garnet::Platform::GLFWHost.open(8, 8, "Storage image views", visible: false) do |_host|
+      renderer = Garnet::OpenGL::Renderer.new
+      begin
+        image = G::StorageImage.new(4, 4, G::ColorFormat::RGBA8)
+        {% if flag?(:wasm32) %}
+          expect_raises(G::IncompatibleDevice) { renderer.prepare(image.to_texture) }
+        {% else %}
+          first = renderer.prepare(image.to_texture)
+          second = renderer.prepare(image.to_texture)
+          second.handle.should be(first.handle)
+        {% end %}
+      ensure
+        renderer.close
+      end
+    end
+  end
+
   it "uploads a StreamingTexture's latest published pixels once per revision" do
     Garnet::Platform::GLFWHost.open(8, 8, "Streaming texture", visible: false) do |_host|
       renderer = Garnet::OpenGL::Renderer.new

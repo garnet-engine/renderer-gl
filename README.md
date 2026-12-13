@@ -25,6 +25,12 @@ The snippet sketches application-owned draw lists; see [the executable example](
 
 ## Preparation and ownership
 
+On native builds, texture views of one `Graphics::StorageImage` share
+the same GL handle. Check `renderer.features.compute?` before dispatching
+a compute pass. WebGL2 cannot import compute images and raises
+`Graphics::IncompatibleDevice` when asked to prepare one. Ordinary
+textures and streaming uploads work independently of compute support.
+
 `Texture#to_gpu(renderer)` delegates to `Renderer#prepare` and returns a retained `NativeTexture`. A descriptor cache hit does not open/decode content. A miss opens its source, decodes and validates metadata, uploads, closes the reader and releases temporary CPU data. Client-memory OpenGL upload calls consume the passed data before returning; no upload pointer escapes.
 
 `Graphics::StreamingTexture` copies upload only what changed: after `StreamingTexture#update(rect, pixels)` the renderer copies each rectangle published since its last upload with `glTexSubImage2D` and `GL_UNPACK_ROW_LENGTH` (the whole frame when it fell behind or the stream is mipmapped). `spec/streaming_rects_spec.cr` covers padded rows and several rectangles between frames.

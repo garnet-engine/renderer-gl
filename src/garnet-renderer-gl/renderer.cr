@@ -402,6 +402,12 @@ module Garnet::OpenGL
         @storage_images[key] = {WeakRef.new(image), tex}
         tex
       end
+
+      # Keep this overload with the compute implementation. WebGL2 uses
+      # the generic unsupported native-source path for storage images.
+      private def prepare_source(source : Graphics::StorageImageSource, resource) : NativeTexture
+        NativeTexture.new(@device, prepare_storage_image(source.image), resource.info)
+      end
     {% end %}
 
     # Color outputs produced in the block may be overwritten by subsequent
@@ -1450,10 +1456,6 @@ module Garnet::OpenGL
 
     private def prepare_source(source : Graphics::NativeTextureSource, resource) : NativeTexture
       raise Graphics::IncompatibleDevice.new("No native texture import path for this source")
-    end
-
-    private def prepare_source(source : Graphics::StorageImageSource, resource) : NativeTexture
-      NativeTexture.new(@device, prepare_storage_image(source.image), resource.info)
     end
 
     # Allocates (once, cached like decoded textures) and refreshes the GPU

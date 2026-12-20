@@ -489,6 +489,10 @@ module Garnet::OpenGL
       @context.clear(LibGL::COLOR_BUFFER_BIT | LibGL::DEPTH_BUFFER_BIT)
       @context.blend_func_separate(LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA, LibGL::ONE, LibGL::ONE_MINUS_SRC_ALPHA)
       vao.bind
+      unless draws.empty?
+        bind_optional_textures_3d
+        bind_frame_textures_3d(shadow_texture, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex)
+      end
       depth_only = frame.output.depth?
       if depth_only
         @context.active_texture(LibGL::TEXTURE0)
@@ -505,7 +509,6 @@ module Garnet::OpenGL
           clip_plane: frame.clip_plane_uniform, inverse_view_projection: Garnet::Math::Mat4.identity, shadow_bottom_up: false,
           debug_view: frame.debug_view)
       else
-        bind_frame_textures_3d(shadow_texture, specular, refl_probe_tex, probe_texture, cluster_texture, cluster_grid_tex)
         environment = frame.environment.uniforms(frame.eye)
         environment[87] = 1_f32 if specular.bottom_up?
         edges = frame.edges if frame.output.color?
@@ -665,6 +668,18 @@ module Garnet::OpenGL
       {% unless flag?(:wasm32) %}
         @context.polygon_mode(LibGL::FRONT_AND_BACK, mode) unless profile.gles?
       {% end %}
+    end
+
+    # A mesh shader can declare samplers even when the draw does not use
+    # them. Start each pass with complete textures, including when an unlit
+    # UI surface draws first. Real maps and depth copies replace these later.
+    private def bind_optional_textures_3d : Nil
+      bindings = Graphics::Shaders::Mesh3D::BINDINGS
+      white = prepare(Graphics::Drawing.white)
+      nearest = map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest))
+      PHYSICAL_MAPS_3D.each { |name| bind_frame_unit_3d(bindings[name].to_u32, white, nearest) }
+      bind_frame_unit_3d(LIGHTMAP_UNIT_3D, white, nearest)
+      bind_frame_unit_3d(bindings["sceneDepthImage"].to_u32, white, nearest)
     end
 
     # Binds the shadow atlas, specular environment, reflection probe, SH9 probe

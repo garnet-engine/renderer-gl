@@ -80,6 +80,12 @@ texture with `Material3D#uv_set` and `MaterialMap3D#uv_set`; see the
 [shared contract](../graphics/README.md#depth-tested-scenes).
 `spec/uv_sets_spec.cr` renders every set and an occlusion map on set 1.
 
+At the start of each nonempty 3D pass, optional physical maps, the lightmap
+and the scene depth input have a complete white texture. This lets an unlit
+world-space UI surface draw first on a fresh context. Material maps and
+the scene depth copy replace those bindings as needed. Custom shaders
+should still check the material flags before using optional maps.
+
 ## 3D multisampling
 
 A `Frame3D` whose target has `RenderTarget#msaa` above 1 (see the [shared 3D contract](../graphics/README.md#depth-tested-scenes)) renders into multisampled color and `DEPTH_COMPONENT24` renderbuffers, and a `glBlitFramebuffer` resolves the color into the returned texture. Before SSAO and edge lines, a blit resolves depth into the single-sampled depth texture they read. The scene-depth copy for soft materials resolves the same way. The count is lowered to `GL_MAX_SAMPLES`. With 1 sample, frames keep the single-sampled path, with no renderbuffers or blits. OpenGL ES 3 and WebGL2 support the same renderbuffers and blits.

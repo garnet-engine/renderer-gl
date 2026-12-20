@@ -27,6 +27,44 @@ private def gl_center_rgb(image : GG::Image) : Tuple(UInt8, UInt8, UInt8)
 end
 
 describe "Garnet::OpenGL::Renderer Tier 1 Graphics" do
+  it "keeps optional mesh samplers complete when a UI surface is the first 3D draw" do
+    Garnet::Platform::GLFWHost.open(32, 32, "World UI", visible: false) do |_host|
+      renderer = Garnet::OpenGL::Renderer.new
+      begin
+        # Sample every optional input explicitly. Drivers can silently supply
+        # black for an incomplete texture even when the GL error flag is clear.
+        shader = GG::Fragment3D.new(GG::Shaders::Mesh3D::MESH3D_FRAGMENT, glsl: <<-GLSL)
+          #version 330
+          uniform sampler2D garnet_sampler0, garnet_sampler3, garnet_sampler4;
+          uniform sampler2D garnet_sampler5, garnet_sampler6, garnet_sampler8, garnet_sampler10;
+          out vec4 color;
+          void main() {
+            vec2 uv = vec2(0.5);
+            color = texture(garnet_sampler0, uv) * texture(garnet_sampler3, uv)
+                  * texture(garnet_sampler4, uv) * texture(garnet_sampler5, uv)
+                  * texture(garnet_sampler6, uv) * texture(garnet_sampler8, uv)
+                  * texture(garnet_sampler10, uv);
+          }
+          GLSL
+        target = GG::RenderTarget.new(32, 32)
+        drawing = GG::Drawing.record do |canvas|
+          canvas.scale(32_f32, 32_f32)
+          canvas.draw_mesh(GG::Drawing.quad, GG::Material.new(GG::TextureRegion.new(GG::Drawing.white),
+            tint: Garnet::Color.new(1_f32, 0_f32, 0_f32, 1_f32)))
+        end
+        material = GG::Material3D.new(unlit: true, alpha: :blend, casts_shadow: false, program: shader)
+        draw = GG::Draw3D.new(gl_quad_mesh, Garnet::Math::Mat4.identity,
+          material: material, surface: GG::Surface3D.new(drawing, target))
+        frame = GG::Frame3D.new([draw], Garnet::Math::Mat4.identity, target, Garnet::Color::BLACK)
+        renderer.with_frame_targets do
+          gl_center_rgb(renderer.readback(renderer.render(frame))).should eq({255_u8, 0_u8, 0_u8})
+        end
+      ensure
+        renderer.close
+      end
+    end
+  end
+
   it "reports GPU timings via GL_TIME_ELAPSED, renders 256-light Forward+, SH9 probes, Multiply, SSR, TAA, and MotionBlur3D" do
     Garnet::Platform::GLFWHost.open(32, 32, "Tier1GL", visible: false) do |_host|
       renderer = Garnet::OpenGL::Renderer.new

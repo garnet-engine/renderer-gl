@@ -498,6 +498,9 @@ module Garnet::OpenGL
         @context.active_texture(LibGL::TEXTURE0)
         shadow_texture.handle.bind(::GL::Texture::Target::Texture2D)
         @context.bind_sampler(0_u32, map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest)))
+      end
+      # A vertex graph can read the eye and scene uniforms even in a depth pass.
+      if depth_only && !draws.any?(&.draw.material.vertex)
         edges = nil
         ssao = nil
         needs_scene_depth = false
@@ -532,7 +535,7 @@ module Garnet::OpenGL
       current = nil
       reset_draw_state_3d
       begin_debug_view_3d(frame.debug_view)
-      custom_programs = frame.output.color? && frame.debug_view.lit?
+      custom_fragments = frame.output.color? && frame.debug_view.lit?
       first, last = if edges || ssao || needs_scene_depth
                       @phase_first_3d.clear
                       @phase_last_3d.clear
@@ -595,8 +598,8 @@ module Garnet::OpenGL
           scope_name = index == 0 ? "scene.opaque" : "scene.translucent"
           gpu_scope(scope_name) do
             phase.each do |(batch, batch_idx)|
-              program = program_3d(custom_programs ? batch.draw.material.program : nil,
-                vertex: custom_programs ? batch.draw.material.vertex : nil)
+              program = program_3d(custom_fragments ? batch.draw.material.program : nil,
+                vertex: batch.draw.material.vertex)
               unless program.same?(current)
                 program.use
                 current = program
@@ -607,8 +610,8 @@ module Garnet::OpenGL
           end
         else
           phase.each do |(batch, batch_idx)|
-            program = program_3d(custom_programs ? batch.draw.material.program : nil,
-              vertex: custom_programs ? batch.draw.material.vertex : nil)
+            program = program_3d(custom_fragments ? batch.draw.material.program : nil,
+              vertex: batch.draw.material.vertex)
             unless program.same?(current)
               program.use
               current = program
@@ -723,7 +726,7 @@ module Garnet::OpenGL
         draw = batch.draw
         material = draw.material
         mesh = draw.mesh
-        bytes = if depth_only
+        bytes = if depth_only && !material.vertex
                   stage_depth_uniform_bytes_3d(batch, mesh, material)
                 else
                   resolved = prepare(material.texture || Graphics::Drawing.white)
@@ -739,7 +742,7 @@ module Garnet::OpenGL
                 end
         offset = align_uniforms_3d(staged)
         staged.write(bytes)
-        parameter_offset = if !depth_only && frame.output.color? && (material.program || material.vertex) && (values = material.parameters)
+        parameter_offset = if (material.vertex || (frame.output.color? && frame.debug_view.lit? && material.program)) && (values = material.parameters)
                              at = align_uniforms_3d(staged)
                              values.with_bytes { |parameters| staged.write(parameters) }
                              at
@@ -836,12 +839,12 @@ module Garnet::OpenGL
         cull ? @context.enable(LibGL::CULL_FACE) : @context.disable(LibGL::CULL_FACE)
         @state_cull = cull
       end
-      bind_mesh_3d(vao, draw, mesh, material, depth_only)
+      bind_mesh_3d(vao, draw, mesh, material, depth_only && !material.vertex)
       offset, parameter_offset = @uniform_offsets_3d.unsafe_fetch(batch_idx)
       uniform = ::GL::Buffer::Target::Uniform
       buffer = @uniform_buffer_3d || raise Graphics::BackendError.new("3D uniforms were not staged")
       uniform.bind_buffer_range(DRAW_BINDING_3D, buffer, LibGL::IntPtr.new(offset), LibGL::IntPtr.new(Graphics::Shaders::Mesh3D::Draw3D::SIZE))
-      if (start = parameter_offset) && (param_size = material.program.try(&.parameter_size) || material.vertex.try(&.parameter_size))
+      if (start = parameter_offset) && (param_size = material.parameters.try(&.size))
         uniform.bind_buffer_range(PARAMETER_BINDING_3D, buffer, LibGL::IntPtr.new(start), LibGL::IntPtr.new(param_size)) if param_size > 0
       end
       morph_tex = prepare(mesh.morph_atlas_texture || Graphics::Drawing.white)

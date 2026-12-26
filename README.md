@@ -92,7 +92,12 @@ A `Frame3D` whose target has `RenderTarget#msaa` above 1 (see the [shared 3D con
 
 ## Debug views and GPU timings
 
-`Frame3D#debug_view` (see the [shared contract](../graphics/README.md#debug-views-and-gpu-timings)) applies to the main scene pass; shadow, depth and mask passes are unchanged. In any view other than `Lit`, every batch draws with the built-in mesh program (custom `Material3D#program` fragments are skipped) and the program writes the view's color.
+`Frame3D#debug_view` (see the [shared contract](../graphics/README.md#debug-views-and-gpu-timings)) applies to the main scene pass; shadow, depth and mask passes are unchanged. In any view other than `Lit`, every batch draws with the built-in mesh fragment shader (custom `Material3D#program` fragments are skipped) and the program writes the view's color.
+
+Custom `Vertex3D` shaders and their per-draw parameters run in debug views,
+shadow and camera depth, outline masks, normal/roughness and velocity passes.
+This keeps their silhouettes aligned with the lit image. Motion vectors still
+depend on the current and previous clip positions supplied by the shader.
 
 - **Wireframe** sets `glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)` for the pass and restores `GL_FILL` afterwards. OpenGL ES 3 and WebGL2 have no polygon modes, so these builds render the view solid.
 - **Overdraw** disables `GL_DEPTH_TEST` and depth writes and blends every batch additively (`ONE`, `ONE`), so pixels shaded more often appear brighter. The pass restores depth testing, the depth mask and the default blend function afterwards.

@@ -1,4 +1,5 @@
 require "spec"
+require "garnet-graphics-testing/vertex_shift"
 require "garnet-platform-glfw"
 require "../src/garnet-renderer-gl"
 
@@ -44,6 +45,23 @@ private def covered(image : DV::Image) : Int32
 end
 
 describe "OpenGL debug views" do
+  it "keeps per-draw vertex offsets in debug and auxiliary passes" do
+    Garnet::Platform::GLFWHost.open(32, 32, "Vertex shift", visible: false) do |_host|
+      renderer = Garnet::OpenGL::Renderer.new
+      begin
+        Garnet::Graphics::Testing.vertex_shift_frames.each do |pass, frame|
+          image = renderer.readback(renderer.render(frame))
+          pixels = image.pixels.to_a
+          clear = pixels[0, 4]
+          covered = [4, 16, 28].map { |x| pixels[16 * image.row_stride + x * 4, 4] != clear }
+          covered.should eq([true, false, true]), "#{pass} coverage was #{covered}"
+        end
+      ensure
+        renderer.close
+      end
+    end
+  end
+
   it "keeps the element buffer bound when another mesh streams into the same slab" do
     Garnet::Platform::GLFWHost.open(32, 32, "Streamed neighbors", visible: false) do |_host|
       renderer = Garnet::OpenGL::Renderer.new

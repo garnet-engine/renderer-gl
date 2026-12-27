@@ -839,7 +839,10 @@ module Garnet::OpenGL
         cull ? @context.enable(LibGL::CULL_FACE) : @context.disable(LibGL::CULL_FACE)
         @state_cull = cull
       end
-      bind_mesh_3d(vao, draw, mesh, material, depth_only && !material.vertex)
+      # A custom vertex stage may sample displacement maps even when
+      # the pass writes only depth. Keep its streams and bindings together.
+      minimal = depth_only && !material.vertex
+      bind_mesh_3d(vao, draw, mesh, material, minimal)
       offset, parameter_offset = @uniform_offsets_3d.unsafe_fetch(batch_idx)
       uniform = ::GL::Buffer::Target::Uniform
       buffer = @uniform_buffer_3d || raise Graphics::BackendError.new("3D uniforms were not staged")
@@ -852,7 +855,7 @@ module Garnet::OpenGL
       morph_tex.handle.bind(::GL::Texture::Target::Texture2D)
       @context.bind_sampler(MORPH_TARGETS_UNIT_3D, map_sampler_3d(Graphics::Sampler3D.new(filter: :nearest)))
       @context.active_texture(LibGL::TEXTURE0)
-      bind_material_3d(material, depth_only)
+      bind_material_3d(material, minimal)
       @context.draw_elements_instanced(LibGL::TRIANGLES, mesh.indices.size, LibGL::UNSIGNED_INT, Pointer(Void).new(@state_index_offset.to_u64), batch.size)
     end
 

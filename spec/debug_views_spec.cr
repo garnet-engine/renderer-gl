@@ -45,6 +45,41 @@ private def covered(image : DV::Image) : Int32
 end
 
 describe "OpenGL debug views" do
+  it "binds each custom vertex heightmap for camera depth and shadows" do
+    entry = DV::Shaders::Mesh3D::MESH3D_VERTEX
+    # The two otherwise identical meshes separate only when the vertex
+    # shader receives the correct map for each draw.
+    source = entry.glsl.sub("void main()", "void stockVertex()") + <<-GLSL
+      uniform sampler2D garnet_sampler4;
+      void main() {
+          stockVertex();
+          gl_Position.x += (textureLod(garnet_sampler4, vec2(0.5), 0.0).r - 0.5) * 1.5;
+      }
+      GLSL
+    vertex = DV::Vertex3D.new(entry, glsl: source)
+    pose = Garnet::Math::Mat4.identity.translate(-0.25_f32, 0.5_f32, -1_f32).scale(0.5_f32, 1_f32, 1_f32)
+    draws = [0_u8, 255_u8].map do |red|
+      image = DV::Image.new(1, 1, Bytes[red, 0, 0, 255], color_space: DV::ColorSpace::Linear)
+      physical = DV::PhysicalMaterial3D.new(normal_map: DV::MaterialMap3D.new(DV::Texture.new(image)))
+      DV::Draw3D.new(DV::Mesh3D::PLANE, pose, material: DV::Material3D.new(vertex: vertex, physical: physical))
+    end
+    camera = Garnet::Math::Mat4.orthographic(2_f32, 2_f32, 0.1_f32, 10_f32)
+    depth = DV::Frame3D.new(draws, camera, DV::RenderTarget.new(32, 32)).depth_frame
+    shadow = DV::Shadow3D.new(camera, DV::RenderTarget.new(32, 32), draws).frames.first
+    Garnet::Platform::GLFWHost.open(32, 32, "Vertex texture", visible: false) do |_host|
+      renderer = Garnet::OpenGL::Renderer.new
+      begin
+        {depth, shadow}.each do |frame|
+          image = renderer.readback(renderer.render(frame))
+          clear = rgba(image, 0, 0)
+          [4, 16, 28].map { |x| rgba(image, x, 16) != clear }.should eq([true, false, true])
+        end
+      ensure
+        renderer.close
+      end
+    end
+  end
+
   it "keeps per-draw vertex offsets in debug and auxiliary passes" do
     Garnet::Platform::GLFWHost.open(32, 32, "Vertex shift", visible: false) do |_host|
       renderer = Garnet::OpenGL::Renderer.new

@@ -96,7 +96,9 @@ A `Frame3D` whose target has `RenderTarget#msaa` above 1 (see the [shared 3D con
 
 Custom `Vertex3D` shaders and their per-draw parameters run in debug views,
 shadow and camera depth, outline masks, normal/roughness and velocity passes.
-This keeps their silhouettes aligned with the lit image. Motion vectors still
+Camera depth and shadow passes bind the material textures for every custom
+vertex draw so heightmap displacement follows the lit silhouette. Meshes
+using the built-in vertex stage keep the fast depth path. Motion vectors still
 depend on the current and previous clip positions supplied by the shader.
 
 - **Wireframe** sets `glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)` for the pass and restores `GL_FILL` afterwards. OpenGL ES 3 and WebGL2 have no polygon modes, so these builds render the view solid.

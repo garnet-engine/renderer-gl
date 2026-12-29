@@ -2,6 +2,25 @@ require "garnet-graphics"
 require "gl/profile"
 require "weak_ref"
 
+{% if flag?(:darwin) && !flag?(:ios) %}
+  @[Link(framework: "OpenGL")]
+  @[Link(framework: "IOSurface")]
+  private lib LibMacIOSurfaceGL
+    fun cgl_get_current_context = CGLGetCurrentContext : Void*
+    fun cgl_tex_image_iosurface_2d = CGLTexImageIOSurface2D(
+      ctx : Void*,
+      target : UInt32,
+      internal_format : UInt32,
+      width : Int32,
+      height : Int32,
+      format : UInt32,
+      type : UInt32,
+      io_surface : Void*,
+      plane : UInt32,
+    ) : Int32
+  end
+{% end %}
+
 module Garnet::OpenGL
   # Whether the renderer checks `glGetError` and framebuffer completeness as it
   # goes. Both force a synchronous round trip to the driver/GPU, so release and
@@ -701,7 +720,22 @@ module Garnet::OpenGL
       raise ArgumentError.new("Image exceeds device texture limit") if info.width > @max_texture_size || info.height > @max_texture_size
       name = ::GL::Texture.new
       begin
-        name.rgba8(info.width, info.height, srgb: info.color_space.srgb?)
+        case info.format
+        when Graphics::ColorFormat::R8
+          name.bind(::GL::Texture::Target::Texture2D) do
+            @context.pixel_storei(LibGL::UNPACK_ALIGNMENT, 1)
+            @context.pixel_storei(LibGL::UNPACK_ROW_LENGTH, 0)
+            LibGL.tex_image_2d(LibGL::TEXTURE_2D, 0, 0x8229_i32, info.width, info.height, 0, 0x1903_u32, LibGL::UNSIGNED_BYTE, Pointer(Void).null)
+          end
+        when Graphics::ColorFormat::RG8
+          name.bind(::GL::Texture::Target::Texture2D) do
+            @context.pixel_storei(LibGL::UNPACK_ALIGNMENT, 1)
+            @context.pixel_storei(LibGL::UNPACK_ROW_LENGTH, 0)
+            LibGL.tex_image_2d(LibGL::TEXTURE_2D, 0, 0x822B_i32, info.width, info.height, 0, 0x8227_u32, LibGL::UNSIGNED_BYTE, Pointer(Void).null)
+          end
+        else
+          name.rgba8(info.width, info.height, srgb: info.color_space.srgb?)
+        end
         check_error
         track(name, info, levels: levels)
       rescue error
@@ -743,16 +777,22 @@ module Garnet::OpenGL
 
     private def upload_pixels(native : NativeTexture, upload : Graphics::PixelUpload, pixels : Bytes,
                               x : Int32, y : Int32, width : Int32, height : Int32) : Nil
+      bpp = native.info.format.bytes_per_pixel
+      gl_fmt = case native.info.format
+               when Graphics::ColorFormat::R8  then 0x1903_u32 # GL_RED
+               when Graphics::ColorFormat::RG8 then 0x8227_u32 # GL_RG
+               else                                 LibGL::RGBA
+               end
       pitch = upload.stride
-      if pitch % 4 != 0
+      if pitch % bpp != 0
         pixels = upload.packed
         pitch = upload.row
       end
       native.handle.bind(::GL::Texture::Target::Texture2D) do |_, target|
         @context.pixel_storei(LibGL::UNPACK_ALIGNMENT, 1)
-        @context.pixel_storei(LibGL::UNPACK_ROW_LENGTH, pitch // 4)
+        @context.pixel_storei(LibGL::UNPACK_ROW_LENGTH, pitch // bpp)
         begin
-          target.tex_sub_image2_d(0, x, y, width, height, LibGL::RGBA, LibGL::UNSIGNED_BYTE, pixels.to_unsafe.as(Void*))
+          target.tex_sub_image2_d(0, x, y, width, height, gl_fmt, LibGL::UNSIGNED_BYTE, pixels.to_unsafe.as(Void*))
           check_error
         ensure
           @context.pixel_storei(LibGL::UNPACK_ROW_LENGTH, 0)
@@ -940,6 +980,17 @@ module Garnet::OpenGL
       release_fbo_for_texture_2d(handle.to_unsafe)
       handle.delete
       nil
+    end
+
+    private def release_untracked_texture(value) : Bool
+      return false unless value.is_a?(Graphics::TextureResource)
+      source = value.source
+      return false unless source.is_a?(TextureSource)
+      native = source.native
+      return false unless native.device.same?(@device)
+      release_fbo_for_texture_2d(native.handle.to_unsafe)
+      native.handle.delete
+      true
     end
 
     # Reports whether `#close` has run.
@@ -1244,10 +1295,16 @@ module Garnet::OpenGL
       @staged_2d_draws.clear
     end
 
+    @custom_programs_2d = {} of String => ::GL::Program
+
     # The linked program that draws 2D *fragment* stages.
     private def program_2d(fragment : Graphics::Draw2DStage) : ::GL::Program
-      entry = fragment.is_a?(Graphics::Fragment2D) ? fragment : fragment.shader
-      @programs_2d[fragment] ||= screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, entry, Draw2DShaders::BINDINGS)
+      if fragment.is_a?(Graphics::Fragment2D)
+        key = profile.gles? ? fragment.essl : fragment.glsl
+        @custom_programs_2d[key] ||= screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, fragment, Draw2DShaders::BINDINGS)
+      else
+        @programs_2d[fragment] ||= screen_program_3d(Draw2DShaders::DRAW2D_VERTEX, fragment.shader, Draw2DShaders::BINDINGS)
+      end
     end
 
     private def uniform_alignment_2d : Int32
@@ -1473,6 +1530,15 @@ module Garnet::OpenGL
       cache_texture(resource)
       info = native.info
       revision = native.stream_revision
+      {% if flag?(:darwin) && !flag?(:ios) %}
+        if source.stream.has_iosurface?
+          native.stream_revision = source.stream.iosurface_since(revision) do |io_surface, plane|
+            upload_iosurface(native, io_surface, plane)
+          end
+          generate_mipmaps(native) unless native.stream_revision == revision
+          return native
+        end
+      {% end %}
       # Only the rectangles published since this copy (or the whole frame).
       native.stream_revision = source.stream.upload_since(revision) do |pixels, rect|
         upload = Graphics::PixelUpload.region(info, pixels, rect)
@@ -1482,6 +1548,53 @@ module Garnet::OpenGL
       generate_mipmaps(native) unless native.stream_revision == revision
       native
     end
+
+    {% if flag?(:darwin) && !flag?(:ios) %}
+      @iosurface_rect_tex : UInt32 = 0_u32
+      @iosurface_read_fbo : UInt32 = 0_u32
+      @iosurface_draw_fbo : UInt32 = 0_u32
+
+      # Zero-copy macOS IOSurface -> GL_TEXTURE_2D blit (0 CPU bytes copied).
+      private def upload_iosurface(native : NativeTexture, io_surface : Pointer(Void), plane : Int32) : Nil
+        ctx = LibMacIOSurfaceGL.cgl_get_current_context
+        return if ctx.null?
+
+        if @iosurface_rect_tex == 0_u32
+          tex = 0_u32
+          LibGL.gen_textures(1, pointerof(tex))
+          @iosurface_rect_tex = tex
+          rfbo = 0_u32
+          dfbo = 0_u32
+          LibGL.gen_framebuffers(1, pointerof(rfbo))
+          LibGL.gen_framebuffers(1, pointerof(dfbo))
+          @iosurface_read_fbo = rfbo
+          @iosurface_draw_fbo = dfbo
+        end
+
+        w = native.info.width
+        h = native.info.height
+        internal_fmt, gl_fmt = case native.info.format
+                               when Graphics::ColorFormat::R8  then {0x8229_u32, 0x1903_u32} # GL_R8, GL_RED
+                               when Graphics::ColorFormat::RG8 then {0x822B_u32, 0x8227_u32} # GL_RG8, GL_RG
+                               else                                 {LibGL::RGBA8, LibGL::RGBA}
+                               end
+
+        gl_tex_rect = 0x84F5_u32 # GL_TEXTURE_RECTANGLE
+        LibGL.bind_texture(gl_tex_rect, @iosurface_rect_tex)
+        err = LibMacIOSurfaceGL.cgl_tex_image_iosurface_2d(
+          ctx, gl_tex_rect, internal_fmt, w, h, gl_fmt, LibGL::UNSIGNED_BYTE, io_surface, plane.to_u32
+        )
+        if err == 0
+          LibGL.bind_framebuffer(0x8CA8_u32, @iosurface_read_fbo) # GL_READ_FRAMEBUFFER
+          LibGL.framebuffer_texture_2d(0x8CA8_u32, LibGL::COLOR_ATTACHMENT0, gl_tex_rect, @iosurface_rect_tex, 0)
+          LibGL.bind_framebuffer(0x8CA9_u32, @iosurface_draw_fbo) # GL_DRAW_FRAMEBUFFER
+          LibGL.framebuffer_texture_2d(0x8CA9_u32, LibGL::COLOR_ATTACHMENT0, LibGL::TEXTURE_2D, native.handle.to_unsafe, 0)
+          LibGL.blit_framebuffer(0, 0, w, h, 0, 0, w, h, LibGL::COLOR_BUFFER_BIT, LibGL::NEAREST)
+          LibGL.bind_framebuffer(LibGL::FRAMEBUFFER, 0_u32)
+        end
+        LibGL.bind_texture(gl_tex_rect, 0_u32)
+      end
+    {% end %}
 
     private def prepare_source(source : TextureSource, resource) : NativeTexture
       check_native(source.native)
